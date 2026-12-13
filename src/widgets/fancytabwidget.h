@@ -2,7 +2,7 @@
  * Strawberry Music Player
  * This file was part of Clementine.
  * Copyright 2018, Vikram Ambrose <ambroseworks@gmail.com>
- * Copyright 2018-2024, Jonas Kvinge <jonas@jkvinge.net>
+ * Copyright 2018-2026, Jonas Kvinge <jonas@jkvinge.net>
  *
  * Strawberry is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -72,8 +72,9 @@ class FancyTabWidget : public QTabWidget {
 
   bool EnableTab(QWidget *widget_view);
   bool DisableTab(QWidget *widget_view);
+  // Removes the tab added with AddTab(), the widget is not deleted, it's without a parent after this.
+  bool RemoveTab(QWidget *widget_view);
 
-  void AddSpacer();
   void AddBottomWidget(QWidget *widget_view);
   void SetBackgroundPixmap(const QPixmap &pixmap);
   int IndexOfTab(QWidget *widget);
@@ -104,7 +105,7 @@ class FancyTabWidget : public QTabWidget {
     bool image_tint = false;
     int backdrop_alpha = 255;
   };
-  static QPixmap RenderBackground(const QSize &size, const BackgroundOptions &options);
+  static QPixmap RenderBackground(const QSize &size, const BackgroundOptions &options, const qreal device_pixel_ratio = 1.0);
   // The graphics of the Strawberry and Clementine backgrounds, null for the other backgrounds.
   static QPixmap BackgroundGraphics(const int mode);
 
@@ -122,6 +123,7 @@ class FancyTabWidget : public QTabWidget {
 
  private:
   void addMenuItem(QActionGroup *group, const QString &text, Mode mode);
+  void UpdateIconSize();
 
  Q_SIGNALS:
   void ModeChanged(const FancyTabWidget::Mode mode);

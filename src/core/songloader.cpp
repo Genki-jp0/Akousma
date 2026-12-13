@@ -22,6 +22,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <utility>
 
 #include <gst/gst.h>
 
@@ -33,27 +34,34 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QList>
 #include <QSet>
+#include <QHash>
+#include <QMultiHash>
 #include <QTimer>
 #include <QString>
 #include <QUrl>
 #include <QEventLoop>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QSignalBlocker>
 
 #include "includes/shared_ptr.h"
+#include "utilities/strutils.h"
 #include "core/logging.h"
+#include "core/settings.h"
 #include "core/signalchecker.h"
 #include "core/song.h"
 #include "core/database.h"
 #include "core/urlhandlers.h"
 #include "core/streamtlsverification.h"
 #include "songloader.h"
-#include "tagreader/tagreaderclient.h"
+#include "tagger/taggerclient.h"
 #include "collection/collectionbackend.h"
 #include "playlistparsers/cueparser.h"
 #include "playlistparsers/parserbase.h"
 #include "playlistparsers/playlistparser.h"
+#include "constants/backendsettings.h"
 
 #ifdef HAVE_AUDIOCD
 #  include "device/cddasongloader.h"
@@ -62,27 +70,60 @@
 using namespace Qt::Literals::StringLiterals;
 
 namespace {
+
 constexpr int kDefaultTimeout = 5000;
+
+// Returns the songs in the collection of the file, by the beginning of the loaded track of the file they are loaded in the place of.
+// A song is loaded in the place of the loaded track with the same beginning, so the tracks keep the order of the CUE sheet, also when it has tracks of the file after the tracks of another file.
+// The other songs are loaded in their order by beginning, before the track with the next beginning, or after the track with the last beginning, so they're kept in order when the CUE sheet has fewer tracks than the collection.
+// Without a track with the beginning of a song, like when the file is loaded as one track because the CUE sheet can't be read, all the songs are loaded in the place of the first track.
+QHash<qint64, SongList> CollectionSongsByTrack(const SongList &song_group, const Song &first_song, SongList collection_songs) {
+
+  std::stable_sort(collection_songs.begin(), collection_songs.end(), [](const Song &left, const Song &right) { return left.beginning_nanosec() < right.beginning_nanosec(); });
+
+  QList<qint64> track_beginnings;
+  for (const Song &collection_song : std::as_const(collection_songs)) {
+    if (std::any_of(song_group.constBegin(), song_group.constEnd(), [&first_song, &collection_song](const Song &song) { return song.url() == first_song.url() && song.beginning_nanosec() == collection_song.beginning_nanosec(); })) {
+      track_beginnings << collection_song.beginning_nanosec();
+    }
+  }
+
+  QHash<qint64, SongList> collection_songs_by_track;
+  if (track_beginnings.isEmpty()) {
+    collection_songs_by_track.insert(first_song.beginning_nanosec(), collection_songs);
+    return collection_songs_by_track;
+  }
+
+  for (const Song &collection_song : std::as_const(collection_songs)) {
+    const QList<qint64>::const_iterator it_track_beginning = std::lower_bound(track_beginnings.constBegin(), track_beginnings.constEnd(), collection_song.beginning_nanosec());
+    collection_songs_by_track[it_track_beginning == track_beginnings.constEnd() ? track_beginnings.last() : *it_track_beginning] << collection_song;
+  }
+
+  return collection_songs_by_track;
+
 }
+
+}  // namespace
 
 QSet<QString> SongLoader::sRawUriSchemes;
 
 SongLoader::SongLoader(const SharedPtr<UrlHandlers> url_handlers,
                        const SharedPtr<CollectionBackendInterface> collection_backend,
-                       const SharedPtr<TagReaderClient> tagreader_client,
+                       const SharedPtr<TaggerClient> tagger_client,
                        QObject *parent)
     : QObject(parent),
       url_handlers_(url_handlers),
       collection_backend_(collection_backend),
-      tagreader_client_(tagreader_client),
+      tagger_client_(tagger_client),
       timeout_timer_(new QTimer(this)),
-      playlist_parser_(new PlaylistParser(tagreader_client, collection_backend, this)),
-      cue_parser_(new CueParser(tagreader_client, collection_backend, this)),
+      playlist_parser_(new PlaylistParser(tagger_client, collection_backend, this)),
+      cue_parser_(new CueParser(tagger_client, collection_backend, this)),
       parser_(nullptr),
       state_(State::WaitingForType),
       timeout_(kDefaultTimeout),
-      fakesink_(nullptr),
+      typefind_(nullptr),
       buffer_probe_cb_id_(0),
+      end_of_stream_(false),
       success_(false) {
 
   if (sRawUriSchemes.isEmpty()) {
@@ -90,7 +131,14 @@ SongLoader::SongLoader(const SharedPtr<UrlHandlers> url_handlers,
                    << u"rtsp"_s
                    << u"rtspu"_s
                    << u"rtspt"_s
-                   << u"rtsph"_s;
+                   << u"rtsph"_s
+                   // The URL schemes of the streaming services, the URL handler is only registered while the service is enabled, so the songs can be added when it's not.
+                   << u"subsonic"_s
+                   << u"plex"_s
+                   << u"tidal"_s
+                   << u"spotify"_s
+                   << u"qobuz"_s
+                   << u"jellyfin"_s;
   }
 
   timeout_timer_->setSingleShot(true);
@@ -158,36 +206,38 @@ SongLoader::Result SongLoader::LoadFilenamesBlocking() {
 
 }
 
-SongLoader::Result SongLoader::LoadLocalPartial(const QString &filename) {
+bool SongLoader::IsMediaFile(const QString &filename) const {
 
-  qLog(Debug) << "Fast Loading local file" << filename;
+  // Other files with the name of a CUE sheet, like the CUE sheet itself or lyrics, are not media files.
+  const QString suffix = QFileInfo(filename).suffix();
+  // The accepted extensions are checked first, so the tagger is only asked for the other files.
+  return !Song::kRejectedExtensions.contains(suffix, Qt::CaseInsensitive) && (Song::kAcceptedExtensions.contains(suffix, Qt::CaseInsensitive) || tagger_client_->IsMediaFileBlocking(filename));
 
-  QFileInfo fileinfo(filename);
+}
 
-  if (!fileinfo.exists()) {
-    AddError(tr("File %1 does not exist.").arg(filename));
+SongLoader::Result SongLoader::LoadCueSheet(const QString &media_filename, const QString &cue_filename, SongList &songs, const bool collection_lookup, const bool report_errors) {
+
+  // It's a CUE - create virtual tracks
+  QFile cue(cue_filename);
+  if (!cue.open(QIODevice::ReadOnly)) {
+    if (report_errors) {
+      AddError(tr("Could not open CUE file %1 for reading: %2").arg(cue_filename, cue.errorString()));
+    }
     return Result::Error;
   }
 
-  // First check to see if it's a directory - if so we can load all the songs inside right away.
-  if (fileinfo.isDir()) {
-    LoadLocalDirectory(filename);
-    return Result::Success;
+  SongList cue_songs;
+  {
+    // The parser reports the errors of the CUE sheet, like a media file in it which doesn't exist.
+    const QSignalBlocker blocker(report_errors ? nullptr : cue_parser_);
+    cue_songs = cue_parser_->Load(&cue, cue_filename, QFileInfo(media_filename).dir(), collection_lookup).songs;
+  }
+  cue.close();
+  for (const Song &song : cue_songs) {
+    if (song.is_valid()) songs << song;
   }
 
-  // Assume it's just a normal file
-  if (!Song::kRejectedExtensions.contains(fileinfo.suffix(), Qt::CaseInsensitive) &&
-      (tagreader_client_->IsMediaFileBlocking(filename) ||
-       Song::kAcceptedExtensions.contains(fileinfo.suffix(), Qt::CaseInsensitive))) {
-    Song song(Song::Source::LocalFile);
-    song.InitFromFilePartial(filename, fileinfo);
-    if (song.is_valid()) {
-      songs_ << song;
-      return Result::Success;
-    }
-  }
-
-  return Result::Error;
+  return Result::Success;
 
 }
 
@@ -248,27 +298,31 @@ SongLoader::Result SongLoader::LoadLocal(const QString &filename) {
   qLog(Debug) << "Loading local file" << filename;
 
   // Search in the database.
-  const QUrl url = QUrl::fromLocalFile(filename);
-
-  SongList songs = collection_backend_->GetSongsByUrl(url);
+  const SongList songs = CollectionSongs(filename);
   if (!songs.isEmpty()) {
     songs_ = songs;
     return Result::Success;
   }
 
-  const QString canonical_filepath = QFileInfo(filename).canonicalFilePath();
-  if (!canonical_filepath.isEmpty() && canonical_filepath != filename) {
-    const QUrl canonical_filepath_url = QUrl::fromLocalFile(canonical_filepath);
-    songs = collection_backend_->GetSongsByUrl(canonical_filepath_url);
-    if (!songs.isEmpty()) {
-      songs_ = songs;
-      return Result::Success;
-    }
-  }
-
   // It's not in the database, load it asynchronously.
   preload_func_ = std::bind(&SongLoader::LoadLocalAsync, this, filename);
   return Result::BlockingLoadRequired;
+
+}
+
+SongList SongLoader::CollectionSongs(const QString &filename) const {
+
+  const SongList songs = collection_backend_->GetSongsByUrl(QUrl::fromLocalFile(filename));
+  if (!songs.isEmpty()) {
+    return songs;
+  }
+
+  const QString canonical_filepath = QFileInfo(filename).canonicalFilePath();
+  if (!canonical_filepath.isEmpty() && canonical_filepath != filename) {
+    return collection_backend_->GetSongsByUrl(QUrl::fromLocalFile(canonical_filepath));
+  }
+
+  return SongList();
 
 }
 
@@ -310,28 +364,17 @@ SongLoader::Result SongLoader::LoadLocalAsync(const QString &filename) {
   }
 
   // Check if it's a CUE file
-  QString matching_cue = CueParser::FindCueFilename(filename);
+  // The CUE sheet can be of another file, like the CUE sheet of a ripped WAV file next to the file converted to FLAC, then the file itself is loaded, without the errors of the CUE sheet.
+  const QString matching_cue = CueParser::FindCueFilename(filename);
   if (QFile::exists(matching_cue)) {
-    // It's a CUE - create virtual tracks
-    QFile cue(matching_cue);
-    if (cue.open(QIODevice::ReadOnly)) {
-      const SongList songs = cue_parser_->Load(&cue, matching_cue, QDir(filename.section(u'/', 0, -2))).songs;
-      cue.close();
-      for (const Song &song : songs) {
-        if (song.is_valid()) songs_ << song;
-      }
-      return Result::Success;
-    }
-    else {
-      AddError(tr("Could not open CUE file %1 for reading: %2").arg(matching_cue, cue.errorString()));
-      return Result::Error;
+    SongList cue_songs;
+    if (LoadCueSheet(filename, matching_cue, cue_songs, false, false) == Result::Success && std::any_of(cue_songs.constBegin(), cue_songs.constEnd(), [&fileinfo](const Song &song) { return QFileInfo(song.url().toLocalFile()) == fileinfo; })) {
+      return LoadCueSheet(filename, matching_cue, songs_, true, true);
     }
   }
 
   // Assume it's just a normal file
-  if (!Song::kRejectedExtensions.contains(fileinfo.suffix(), Qt::CaseInsensitive) &&
-      (tagreader_client_->IsMediaFileBlocking(filename) ||
-       Song::kAcceptedExtensions.contains(fileinfo.suffix(), Qt::CaseInsensitive))) {
+  if (IsMediaFile(filename)) {
     Song song(Song::Source::LocalFile);
     song.InitFromFilePartial(filename, fileinfo);
     if (song.is_valid()) {
@@ -347,31 +390,31 @@ SongLoader::Result SongLoader::LoadLocalAsync(const QString &filename) {
 void SongLoader::LoadMetadataBlocking() {
 
   for (int i = 0; i < songs_.size(); i++) {
-    EffectiveSongLoad(&songs_[i]);
+    EffectiveSongLoad(songs_[i]);
   }
 
 }
 
-void SongLoader::EffectiveSongLoad(Song *song) {
+void SongLoader::EffectiveSongLoad(Song &song) {
 
-  if (!song || !song->url().isLocalFile()) return;
+  if (!song.url().isLocalFile()) return;
 
-  if (song->init_from_file() && song->filetype() != Song::FileType::Unknown) {
+  if (song.init_from_file() && song.filetype() != Song::FileType::Unknown) {
     // Maybe we loaded the metadata already, for example from a cuesheet.
     return;
   }
 
   // First, try to get the song from the collection
-  Song collection_song = collection_backend_->GetSongByUrl(song->url());
+  Song collection_song = collection_backend_->GetSongByUrl(song.url());
   if (collection_song.is_valid()) {
-    *song = collection_song;
+    song = collection_song;
   }
   else {
     // It's a normal media file
-    const QString filename = song->url().toLocalFile();
-    const TagReaderResult result = tagreader_client_->ReadFileBlocking(filename, song);
+    const QString filename = song.url().toLocalFile();
+    const TaggerResult result = tagger_client_->ReadFileBlocking(filename, song);
     if (!result.success()) {
-      qLog(Error) << "Could not read file" << song->url() << result.error_string();
+      qLog(Error) << "Could not read file" << song.url() << result.error_string();
     }
   }
 
@@ -392,36 +435,119 @@ void SongLoader::LoadPlaylist(ParserBase *parser, const QString &filename) {
 
 }
 
-static bool CompareSongs(const Song &left, const Song &right) {
-
-  // Order by artist, album, disc, track
-  if (left.artist() < right.artist()) return true;
-  if (left.artist() > right.artist()) return false;
-  if (left.album() < right.album()) return true;
-  if (left.album() > right.album()) return false;
-  if (left.disc() < right.disc()) return true;
-  if (left.disc() > right.disc()) return false;
-  if (left.track() < right.track()) return true;
-  if (left.track() > right.track()) return false;
-  return left.url() < right.url();
-
-}
-
 void SongLoader::LoadLocalDirectory(const QString &filename) {
 
+  // The media files are found first, so a CUE sheet is loaded for all the files it has tracks of, also files with other names, which can be found before the file with the name of the CUE sheet.
+  QStringList media_filenames;
+  QSet<QString> media_filename_set;
   QDirIterator it(filename, QDir::Files | QDir::NoDotAndDotDot | QDir::Readable, QDirIterator::Subdirectories);
-
   while (it.hasNext()) {
-    LoadLocalPartial(it.next());
+    const QString media_filename = QDir::cleanPath(it.next());
+    if (!IsMediaFile(media_filename)) continue;
+    media_filenames << media_filename;
+    media_filename_set.insert(media_filename);
   }
 
-  std::stable_sort(songs_.begin(), songs_.end(), CompareSongs);
+  // The files are sorted, so the CUE sheet a file with tracks in more than one CUE sheet is loaded with doesn't depend on the order of the files in the directory.
+  media_filenames.sort();
+
+  // The CUE sheet has the filenames as they are written in it, which can be in another case on a case-insensitive filesystem, so the files are matched with the files of the directory, QFileInfo compares them case-insensitively on those filesystems.
+  // The files of the directory are found by their case folded canonical path, which is the same for the paths QFileInfo compares as equal, so each file is only compared with the files with that path, and the canonical paths are only made once, when a filename is not found.
+  // A file which doesn't exist is not a file of the directory, so it's not compared.
+  QHash<QString, QString> directory_filenames;
+  QMultiHash<QString, QString> canonical_media_filenames;
+  const auto directory_filename = [&media_filenames, &media_filename_set, &directory_filenames, &canonical_media_filenames](const QString &song_filename) {
+    if (media_filename_set.contains(song_filename)) return song_filename;
+    QHash<QString, QString>::const_iterator it_filename = directory_filenames.constFind(song_filename);
+    if (it_filename == directory_filenames.constEnd()) {
+      QString media_filename;
+      const QFileInfo song_fileinfo(song_filename);
+      if (song_fileinfo.exists()) {
+        if (canonical_media_filenames.isEmpty()) {
+          for (const QString &directory_media_filename : media_filenames) {
+            canonical_media_filenames.insert(QFileInfo(directory_media_filename).canonicalFilePath().toCaseFolded(), directory_media_filename);
+          }
+        }
+        const QStringList candidate_filenames = canonical_media_filenames.values(song_fileinfo.canonicalFilePath().toCaseFolded());
+        const QStringList::const_iterator it_media_filename = std::find_if(candidate_filenames.constBegin(), candidate_filenames.constEnd(), [&song_fileinfo](const QString &candidate_filename) { return QFileInfo(candidate_filename) == song_fileinfo; });
+        if (it_media_filename != candidate_filenames.constEnd()) media_filename = *it_media_filename;
+      }
+      it_filename = directory_filenames.insert(song_filename, media_filename);
+    }
+    return it_filename.value();
+  };
+
+  // A file with a CUE sheet is loaded as the tracks of the CUE sheet, like a single file, otherwise the whole file is one track.
+  // The tracks of a CUE sheet are kept together in the order of the CUE sheet, which can have tracks with different artists.
+  // Only the tracks of files in the directory are loaded, and a file with tracks in more than one CUE sheet is loaded with the first one.
+  // The whole file is loaded when the CUE sheet can't be read or has no tracks of the file.
+  // The CUE sheet is also loaded for a file in the collection, since it can have tracks of other files, which are not in the collection, the files in the collection are replaced by their tracks in the collection below.
+  QList<SongList> song_groups;
+  QSet<QString> cue_filenames;
+  QSet<QString> cue_media_filenames;
+  // The CUE sheet of a file is also loaded when the file has tracks in another CUE sheet, since it can have tracks of other files, which have no CUE sheet with their name.
+  for (const QString &media_filename : std::as_const(media_filenames)) {
+    const QString cue_filename = CueParser::FindCueFilename(media_filename);
+    if (cue_filename.isEmpty() || cue_filenames.contains(cue_filename)) continue;
+    cue_filenames.insert(cue_filename);
+    SongList cue_songs;
+    // The tracks are loaded without the collection lookup, which reads the metadata of each file once, not for each track.
+    // The errors of the CUE sheet are not reported, since the whole file is loaded when the CUE sheet can't be read or has no tracks of the file, like a CUE sheet of a ripped WAV file next to the file converted to FLAC.
+    if (LoadCueSheet(media_filename, cue_filename, cue_songs, false, false) != Result::Success) continue;
+    SongList song_group;
+    QSet<QString> song_group_filenames;
+    for (Song song : std::as_const(cue_songs)) {
+      const QString song_filename = directory_filename(QDir::cleanPath(song.url().toLocalFile()));
+      if (song_filename.isEmpty() || cue_media_filenames.contains(song_filename)) continue;
+      song.set_url(QUrl::fromLocalFile(song_filename));
+      song_group << song;
+      song_group_filenames.insert(song_filename);
+    }
+    cue_media_filenames.unite(song_group_filenames);
+    if (!song_group.isEmpty()) song_groups << song_group;
+  }
+
+  for (const QString &media_filename : std::as_const(media_filenames)) {
+    if (cue_media_filenames.contains(media_filename)) continue;
+    Song song(Song::Source::LocalFile);
+    song.InitFromFilePartial(media_filename, QFileInfo(media_filename));
+    if (song.is_valid()) song_groups << (SongList() << song);
+  }
+
+  // The groups are sorted by the filename of their first song, the files without a CUE sheet only have the filename, so the tags of the tracks of a CUE sheet are not used.
+  std::stable_sort(song_groups.begin(), song_groups.end(), [](const SongList &left, const SongList &right) { return left.first().url() < right.first().url(); });
+
+  // The files in the collection are loaded as their songs in the collection, so a file with a CUE sheet is loaded as all the tracks of the CUE sheet in the collection, not as the first track only.
+  // The collection is looked up once for each file, at its first track, so the file is loaded either as its songs in the collection or as the loaded tracks, also when the file is added to the collection while the directory is loaded.
+  // A file only has tracks in one group, the songs of the file in the collection are loaded in the place of its tracks in the group.
+  SongList songs;
+  QSet<QUrl> collection_urls_looked_up;
+  QHash<QUrl, QHash<qint64, SongList>> collection_songs_by_url;
+  for (const SongList &song_group : std::as_const(song_groups)) {
+    for (const Song &song : song_group) {
+      if (!collection_urls_looked_up.contains(song.url())) {
+        collection_urls_looked_up.insert(song.url());
+        const SongList collection_songs = CollectionSongs(song.url().toLocalFile());
+        if (!collection_songs.isEmpty()) {
+          collection_songs_by_url.insert(song.url(), CollectionSongsByTrack(song_group, song, collection_songs));
+        }
+      }
+      QHash<QUrl, QHash<qint64, SongList>>::iterator it_url = collection_songs_by_url.find(song.url());
+      if (it_url == collection_songs_by_url.end()) {
+        songs << song;
+      }
+      else {
+        songs << it_url.value().take(song.beginning_nanosec());
+      }
+    }
+  }
+  songs_ = songs;
 
   // Load the first song:
   // all songs will be loaded async, but we want the first one in our list to be fully loaded,
   // so if the user has the "Start playing when adding to playlist" preference behaviour set,
   // it can enjoy the first song being played (seek it, have moodbar, etc.)
-  if (!songs_.isEmpty()) EffectiveSongLoad(&(*songs_.begin()));
+  if (!songs_.isEmpty()) EffectiveSongLoad(songs_.first());
 }
 
 void SongLoader::AddAsRawStream() {
@@ -441,6 +567,7 @@ void SongLoader::Timeout() {
   if (!SetStateFinished()) return;
 
   success_ = false;
+  AddError(tr("Timed out loading %1.").arg(Utilities::UrlForLog(url_)));
   StopTypefind();
 
 }
@@ -456,7 +583,7 @@ void SongLoader::StopTypefind() {
   timeout_timer_->stop();
 
   if (success_ && parser_) {
-    qLog(Debug) << "Parsing" << url_ << "with" << parser_->name();
+    qLog(Debug) << "Parsing" << Utilities::UrlForLog(url_) << "with" << parser_->name();
 
     // Parse the playlist
     QBuffer buf(&buffer_);
@@ -469,7 +596,7 @@ void SongLoader::StopTypefind() {
 
   }
   else if (success_) {
-    qLog(Debug) << "Loading" << url_ << "as raw stream";
+    qLog(Debug) << "Loading" << Utilities::UrlForLog(url_) << "as raw stream";
 
     // It wasn't a playlist - just put the URL in as a stream
     AddAsRawStream();
@@ -481,7 +608,7 @@ void SongLoader::StopTypefind() {
 
 SongLoader::Result SongLoader::LoadRemote() {
 
-  qLog(Debug) << "Loading remote file" << url_;
+  qLog(Debug) << "Loading remote file" << Utilities::UrlForLog(url_);
 
   // It's not a local file so we have to fetch it to see what it is.
   // We use gstreamer to do this since it handles funky URLs for us (http://, ssh://, etc) and also has typefinder plugins.
@@ -489,15 +616,13 @@ SongLoader::Result SongLoader::LoadRemote() {
   // Otherwise wait to get 512 bytes of data and do magic on it - if the magic fails then we don't know what it is so return failure.
   // If the magic succeeds then we know for sure it's a playlist - so read the rest of the file, parse the playlist and return success.
 
-  ScheduleTimeoutAsync();
-
   // Create the pipeline - it gets unreffed if it goes out of scope
   SharedPtr<GstElement> pipeline(gst_pipeline_new(nullptr), std::bind(&gst_object_unref, std::placeholders::_1));
 
   // Create the source element automatically based on the URL
   GstElement *source = gst_element_make_from_uri(GST_URI_SRC, url_.toEncoded().constData(), nullptr, nullptr);
   if (!source) {
-    AddError(tr("Couldn't create GStreamer source element for %1").arg(url_.toString()));
+    AddError(tr("Couldn't create GStreamer source element for %1").arg(Utilities::UrlForLog(url_)));
     return Result::Error;
   }
   gst_bin_add(GST_BIN(&*pipeline), source);
@@ -510,20 +635,20 @@ SongLoader::Result SongLoader::LoadRemote() {
   // Create the other elements and link them up
   GstElement *typefind = gst_element_factory_make("typefind", nullptr);
   if (!typefind) {
-    AddError(tr("Couldn't create GStreamer typefind element for %1").arg(url_.toString()));
+    AddError(tr("Couldn't create GStreamer typefind element for %1").arg(Utilities::UrlForLog(url_)));
     return Result::Error;
   }
   gst_bin_add(GST_BIN(&*pipeline), typefind);
 
-  fakesink_ = gst_element_factory_make("fakesink", nullptr);
-  if (!fakesink_) {
-    AddError(tr("Couldn't create GStreamer fakesink element for %1").arg(url_.toString()));
+  GstElement *fakesink = gst_element_factory_make("fakesink", nullptr);
+  if (!fakesink) {
+    AddError(tr("Couldn't create GStreamer fakesink element for %1").arg(Utilities::UrlForLog(url_)));
     return Result::Error;
   }
-  gst_bin_add(GST_BIN(&*pipeline), fakesink_);
+  gst_bin_add(GST_BIN(&*pipeline), fakesink);
 
-  if (!gst_element_link_many(source, typefind, fakesink_, nullptr)) {
-    AddError(tr("Couldn't link GStreamer source, typefind and fakesink elements for %1").arg(url_.toString()));
+  if (!gst_element_link_many(source, typefind, fakesink, nullptr)) {
+    AddError(tr("Couldn't link GStreamer source, typefind and fakesink elements for %1").arg(Utilities::UrlForLog(url_)));
     return Result::Error;
   }
 
@@ -534,15 +659,20 @@ SongLoader::Result SongLoader::LoadRemote() {
     gst_object_unref(bus);
   }
 
-  // Add a probe to the sink so we can capture the data if it's a playlist
-  GstPad *pad = gst_element_get_static_pad(fakesink_, "sink");
+  // Add a probe to the typefind so we can capture the data if it's a playlist.
+  // The probe is before the typefind, since the typefind doesn't pass on the data when it can't find the type.
+  typefind_ = typefind;
+  GstPad *pad = gst_element_get_static_pad(typefind_, "sink");
   if (pad) {
-    buffer_probe_cb_id_ = gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, &DataReady, this, nullptr);
+    buffer_probe_cb_id_ = gst_pad_add_probe(pad, static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM), &DataReady, this, nullptr);
     gst_object_unref(pad);
   }
 
   QEventLoop loop;
   QObject::connect(this, &SongLoader::LoadRemoteFinished, &loop, &QEventLoop::quit);
+
+  // The timeout is started when nothing can fail before waiting anymore, and before the pipeline is started, since the pipeline can finish right away, which stops the timeout.
+  ScheduleTimeoutAsync();
 
   pipeline_ = pipeline;
   gst_element_set_state(&*pipeline, GST_STATE_PLAYING);
@@ -550,7 +680,8 @@ SongLoader::Result SongLoader::LoadRemote() {
   // Wait until loading is finished
   loop.exec();
 
-  return Result::Success;
+  // The error is added by what finished the loading.
+  return success_ ? Result::Success : Result::Error;
 
 }
 
@@ -584,6 +715,14 @@ GstPadProbeReturn SongLoader::DataReady(GstPad *pad, GstPadProbeInfo *info, gpoi
   SongLoader *instance = reinterpret_cast<SongLoader*>(self);
 
   if (instance->state_ == State::Finished) {
+    return GST_PAD_PROBE_OK;
+  }
+
+  if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) {
+    // The typefind doesn't pass on the end of stream when it can't find the type.
+    if (GST_EVENT_TYPE(gst_pad_probe_info_get_event(info)) == GST_EVENT_EOS) {
+      instance->end_of_stream_ = true;
+    }
     return GST_PAD_PROBE_OK;
   }
 
@@ -639,20 +778,30 @@ void SongLoader::ErrorMessageReceived(GstMessage *msg) {
   gchar *debugs = nullptr;
 
   gst_message_parse_error(msg, &error, &debugs);
-  qLog(Error) << error->message;
-  qLog(Error) << debugs;
 
-  QString message_str = QString::fromUtf8(error->message);
+  // The messages can contain the URL, which can have credentials in the query.
+  const QString message_str = QString::fromUtf8(error->message);
+  qLog(Error) << Utilities::RedactUrls(message_str, url_);
+  qLog(Error) << Utilities::RedactUrls(QString::fromUtf8(debugs), url_);
 
   g_error_free(error);
   g_free(debugs);
 
-  if (message_str == QString::fromUtf8(gst_error_get_message(GST_STREAM_ERROR, GST_STREAM_ERROR_TYPE_NOT_FOUND)) && ChangeState(State::WaitingForType, State::WaitingForMagic)) {
+  if (message_str == QString::fromUtf8(gst_error_get_message(GST_STREAM_ERROR, GST_STREAM_ERROR_TYPE_NOT_FOUND))) {
+    // The typefind gives up before the end of the stream when it can't find the type in the first part of a large stream, and then stops the stream, so the rest of the data can't be received.
+    if (!end_of_stream_) {
+      StopTypefindAsync(false, tr("Could not load %1, the type is unknown.").arg(Utilities::UrlForLog(url_)));
+      return;
+    }
     // Don't give up - assume it's a playlist and see if one of our parsers can read it.
-    return;
+    // The whole stream was received before the error, so the data received is all the data.
+    if (ChangeState(State::WaitingForType, State::WaitingForMagic)) {
+      EndOfStreamReached();
+      return;
+    }
   }
 
-  StopTypefindAsync(false);
+  StopTypefindAsync(false, tr("Could not load %1: %2").arg(Utilities::UrlForLog(url_), Utilities::RedactUrls(message_str, url_)));
 
 }
 
@@ -677,7 +826,7 @@ void SongLoader::EndOfStreamReached() {
       break;
 
     case State::WaitingForType:
-      StopTypefindAsync(false);
+      StopTypefindAsync(false, tr("Could not load %1, it is empty.").arg(Utilities::UrlForLog(url_)));
       break;
   }
 
@@ -690,9 +839,9 @@ void SongLoader::MagicReady() {
   parser_ = playlist_parser_->ParserForMagic(buffer_, mime_type_);
 
   if (!parser_) {
-    qLog(Warning) << url_.toString() << "is text, but not a recognised playlist";
+    qLog(Warning) << Utilities::UrlForLog(url_) << "is text, but not a recognised playlist";
     // It doesn't look like a playlist, so just finish
-    StopTypefindAsync(false);
+    StopTypefindAsync(false, tr("Could not load %1, it is text, but not a recognised playlist.").arg(Utilities::UrlForLog(url_)));
     return;
   }
 
@@ -745,11 +894,15 @@ bool SongLoader::SetStateFinished() {
 
 }
 
-void SongLoader::StopTypefindAsync(const bool success) {
+void SongLoader::StopTypefindAsync(const bool success, const QString &error) {
 
   if (!SetStateFinished()) return;
 
   success_ = success;
+  // Only added when this finished the typefind, so an error which lost the race to finish it isn't added.
+  if (!error.isEmpty()) {
+    AddError(error);
+  }
 
   QMetaObject::invokeMethod(this, &SongLoader::StopTypefind, Qt::QueuedConnection);
 
@@ -778,8 +931,8 @@ void SongLoader::CleanupPipeline() {
 
     gst_element_set_state(&*pipeline_, GST_STATE_NULL);
 
-    if (fakesink_ && buffer_probe_cb_id_ != 0) {
-      GstPad *pad = gst_element_get_static_pad(fakesink_, "sink");
+    if (typefind_ && buffer_probe_cb_id_ != 0) {
+      GstPad *pad = gst_element_get_static_pad(typefind_, "sink");
       if (pad) {
         gst_pad_remove_probe(pad, buffer_probe_cb_id_);
         gst_object_unref(pad);
@@ -795,6 +948,8 @@ void SongLoader::CleanupPipeline() {
     }
 
     pipeline_.reset();
+    typefind_ = nullptr;
+    buffer_probe_cb_id_ = 0;
 
   }
 

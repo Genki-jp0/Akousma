@@ -18,6 +18,7 @@
  *
  */
 
+#include <algorithm>
 #include <utility>
 
 #include <QWidget>
@@ -42,6 +43,7 @@
 #include <QStyleOption>
 #include <QFlags>
 #include <QtEvents>
+#include <QScopedValueRollback>
 
 #include "core/multisortfilterproxy.h"
 #include "groupediconview.h"
@@ -61,7 +63,8 @@ GroupedIconView::GroupedIconView(QWidget *parent)
       header_spacing_(10),
       header_indent_(5),
       item_indent_(10),
-      header_text_(u"%1"_s) {
+      header_text_(u"%1"_s),
+      laying_out_items_(false) {
 
   setFlow(LeftToRight);
   setViewMode(IconMode);
@@ -116,6 +119,8 @@ void GroupedIconView::set_header_text(const QString &value) {
 
   header_text_ = value;
 
+  viewport()->update();
+
   Q_EMIT HeaderTextChanged(header_text_);
 
 }
@@ -126,6 +131,11 @@ void GroupedIconView::setModel(QAbstractItemModel *model) {
   proxy_model_->sort(0);
 
   QListView::setModel(proxy_model_);
+
+  // The positions are updated right after rows are removed, not only by the delayed layout of the list view, so the items are not drawn or found at the positions of the rows before them until then.
+  // It's connected after the list view connected to the model, so the list view already removed the rows.
+  QObject::connect(proxy_model_, &MultiSortFilterProxy::rowsRemoved, this, &GroupedIconView::LayoutItems, Qt::UniqueConnection);
+
   LayoutItems();
 
 }
@@ -169,6 +179,15 @@ void GroupedIconView::resizeEvent(QResizeEvent *e) {
   LayoutItems();
 }
 
+void GroupedIconView::doItemsLayout() {
+
+  // The positions of the items and the headers are kept for each row, they are updated after the list view updated the size of the items, like after rows were removed.
+  // While the rows are removed, the list view doesn't have the size of the items.
+  QListView::doItemsLayout();
+  LayoutItems();
+
+}
+
 void GroupedIconView::rowsInserted(const QModelIndex &parent, int start, int end) {
   QListView::rowsInserted(parent, start, end);
   LayoutItems();
@@ -188,6 +207,13 @@ void GroupedIconView::LayoutItems() {
   if (!model()) {
     return;
   }
+
+  // Getting the size of an item updates the layout of the list view when it's pending, which calls this again from doItemsLayout().
+  // The positions are updated here after that with the updated sizes, so they're not added twice.
+  if (laying_out_items_) {
+    return;
+  }
+  const QScopedValueRollback<bool> laying_out_items(laying_out_items_, true);
 
   const int count = model()->rowCount();
 
@@ -209,7 +235,6 @@ void GroupedIconView::LayoutItems() {
       // Add the group header.
       Header header;
       header.y = next_position.y() + max_row_height + header_indent_;
-      header.first_row = i;
       header.text = group;
 
       if (!last_group.isNull()) {
@@ -251,7 +276,7 @@ void GroupedIconView::LayoutItems() {
 
     // Update next index
     next_position.setX(this_position.x() + size.width());
-    max_row_height = qMax(max_row_height, size.height());
+    max_row_height = std::max(max_row_height, size.height());
   }
 
   verticalScrollBar()->setRange(0, next_position.y() + max_row_height - viewport()->height());
@@ -318,10 +343,10 @@ void GroupedIconView::paintEvent(QPaintEvent *e) {
     option.rect = visualRect(*it);
 
     if (flow() == TopToBottom) {
-      option.rect.setWidth(qMin(maxSize, option.rect.width()));
+      option.rect.setWidth(std::min(maxSize, option.rect.width()));
     }
     else {
-      option.rect.setHeight(qMin(maxSize, option.rect.height()));
+      option.rect.setHeight(std::min(maxSize, option.rect.height()));
     }
 
     option.state = opt_state;
@@ -359,7 +384,7 @@ void GroupedIconView::paintEvent(QPaintEvent *e) {
                header_rect.translated(-horizontalOffset(), -verticalOffset()),
                font(),
                palette(),
-               model()->index(header.first_row, 0).data(Role_Group).toString());
+               header_text_.arg(header.text));
   }
 
 }
@@ -434,7 +459,7 @@ QModelIndex GroupedIconView::moveCursor(CursorAction action, const Qt::KeyboardM
     case MoveEnd:   ret = model()->rowCount() - 1; break;
   }
 
-  return model()->index(qBound(0, ret, model()->rowCount() - 1), 0);
+  return model()->index(std::clamp(ret, 0, model()->rowCount() - 1), 0);
 
 }
 

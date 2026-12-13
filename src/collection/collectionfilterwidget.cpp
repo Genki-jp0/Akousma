@@ -179,7 +179,6 @@ void CollectionFilterWidget::Init(CollectionModel *model, CollectionFilter *filt
 
   // Connect signals
   QObject::connect(model_, &CollectionModel::GroupingChanged, group_by_dialog_, &GroupByDialog::CollectionGroupingChanged);
-  QObject::connect(model_, &CollectionModel::GroupingChanged, this, &CollectionFilterWidget::GroupingChanged);
   QObject::connect(group_by_dialog_, &GroupByDialog::Accepted, model_, &CollectionModel::SetGroupBy);
 
   const QList<QAction*> actions = filter_max_ages_.keys();
@@ -211,7 +210,11 @@ void CollectionFilterWidget::Init(CollectionModel *model, CollectionFilter *filt
       model_->SetGroupBy(CollectionModel::Grouping(CollectionModel::GroupBy::AlbumArtist, CollectionModel::GroupBy::AlbumDisc, CollectionModel::GroupBy::None), false);
     }
     s.endGroup();
+    CheckCurrentGrouping(model_->GetGroupBy());
   }
+
+  // GroupingChanged() saves the grouping, so connect it after restoring the grouping from the settings.
+  QObject::connect(model_, &CollectionModel::GroupingChanged, this, &CollectionFilterWidget::GroupingChanged);
 
 }
 
@@ -393,8 +396,7 @@ void CollectionFilterWidget::SaveGroupBy() {
   QByteArray buffer;
   QDataStream datastream(&buffer, QIODevice::WriteOnly);
   datastream << model_->GetGroupBy();
-  s.setValue(SavedGroupingManager::kVersion, u"1"_s);
-  s.setValue(QUrl::toPercentEncoding(name), buffer);
+  SavedGroupingManager::SaveGrouping(s, name, buffer);
   s.endGroup();
 
   UpdateGroupByActions();
@@ -502,7 +504,15 @@ void CollectionFilterWidget::SetFilterMode(CollectionFilterOptions::FilterMode f
 }
 
 void CollectionFilterWidget::ShowInCollection(const QString &search) {
+
+  // The search field is disabled while only the duplicates or the untagged songs are shown, then the search would be applied to them, and it couldn't be changed or cleared, so all songs are shown again.
+  if (!ui_->search_field->isEnabled()) {
+    SetFilterMode(CollectionFilterOptions::FilterMode::All);
+    Q_EMIT FilterModeChanged(CollectionFilterOptions::FilterMode::All);
+  }
+
   ui_->search_field->setText(search);
+
 }
 
 void CollectionFilterWidget::SetAgeFilterEnabled(bool enabled) {

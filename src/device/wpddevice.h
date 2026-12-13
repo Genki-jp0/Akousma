@@ -44,7 +44,7 @@ class DeviceLister;
 class DeviceManager;
 class TaskManager;
 class Database;
-class TagReaderClient;
+class TaggerClient;
 class AlbumCoverLoader;
 class WpdLoader;
 class WpdConnection;
@@ -62,7 +62,7 @@ class WpdDevice : public ConnectedDevice {
                         DeviceManager *device_manager,
                         const SharedPtr<TaskManager> task_manager,
                         const SharedPtr<Database> database,
-                        const SharedPtr<TagReaderClient> tagreader_client,
+                        const SharedPtr<TaggerClient> tagger_client,
                         const SharedPtr<AlbumCoverLoader> albumcover_loader,
                         const int database_id,
                         const bool first_time,
@@ -77,9 +77,9 @@ class WpdDevice : public ConnectedDevice {
   void Close() override;
   bool IsLoading() override { return loader_; }
 
-  bool GetSupportedFiletypes(QList<Song::FileType> *ret) override;
+  bool GetSupportedFiletypes(QList<Song::FileType> &ret) override;
 
-  bool StartCopy(QList<Song::FileType> *supported_types) override;
+  bool StartCopy(QList<Song::FileType> &supported_types) override;
   bool CopyToStorage(const CopyJob &job, QString &error_text) override;
   bool FinishCopy(const bool success, QString &error_text) override;
 
@@ -96,6 +96,7 @@ class WpdDevice : public ConnectedDevice {
   void LoaderAbortTimeout();
 
  private:
+  bool StartTransfer(QList<Song::FileType> *supported_types);
   bool GetSupportedFiletypes(QList<Song::FileType> *ret, WpdConnection *connection);
   // Lets a loader that doesn't stop run out on its own (it deletes itself when it ends) and forgets it.
   void AbandonLoader();
@@ -105,7 +106,7 @@ class WpdDevice : public ConnectedDevice {
  private:
   ScopedPtr<WpdMtaUsage> mta_usage_;
   const SharedPtr<TaskManager> task_manager_;
-  const SharedPtr<TagReaderClient> tagreader_client_;
+  const SharedPtr<TaggerClient> tagger_client_;
 
   WpdLoader *loader_;
   QThread *loader_thread_;

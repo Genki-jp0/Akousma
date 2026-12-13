@@ -103,7 +103,7 @@ ScopedPtr<CredentialsBackendInterface> PasswordCopier::FindBackend(const Credent
   if (selected_backend != CredentialsManager::BackendType::Auto) {
     backend_types << selected_backend;
   }
-  const QList<CredentialsManager::BackendType> auto_backend_types = CredentialsManager::AutoBackendTypes();
+  const QList<CredentialsManager::BackendType> auto_backend_types = CredentialsManager::DefaultAutoBackendTypes();
   for (const CredentialsManager::BackendType backend_type : auto_backend_types) {
     if (!backend_types.contains(backend_type)) backend_types << backend_type;
   }

@@ -39,6 +39,8 @@
 #include "core/logging.h"
 #include "core/signalchecker.h"
 #include "engine/gstpadutils.h"
+#include "engine/gstiopriority.h"
+#include "engine/gstthreadtaskpool.h"
 #include "utilities/threadutils.h"
 #include "waveform/waveformbuilder.h"
 
@@ -223,7 +225,7 @@ void WaveformPipeline::NewPadCallback(GstElement *element, GstPad *pad, gpointer
 
   if (GST_PAD_IS_LINKED(audiopad)) {
     qLog(Warning) << "audiopad is already linked, unlinking old pad";
-    gst_pad_unlink(audiopad, GST_PAD_PEER(audiopad));
+    GstUnlinkSinkPad(audiopad);
   }
 
   gst_pad_link(pad, audiopad);
@@ -262,6 +264,12 @@ GstFlowReturn WaveformPipeline::NewBufferCallback(GstAppSink *app_sink, gpointer
 GstBusSyncReply WaveformPipeline::BusCallbackSync(GstBus *bus, GstMessage *message, gpointer self) {
 
   Q_UNUSED(bus)
+
+  // The pipeline is started from a thread with the idle priority, so with older GLib its streaming threads need their own threads.
+  GstSetBackgroundTaskPool(message);
+
+  // The streaming threads read the file, so they get the idle I/O priority like the thread of the pipeline, also when the pipeline is not running anymore, so it's reset when they leave.
+  GstSetStreamingThreadIOPriority(message, Utilities::IoPriority::IOPRIO_CLASS_IDLE);
 
   WaveformPipeline *instance = reinterpret_cast<WaveformPipeline*>(self);
 
@@ -341,7 +349,8 @@ void WaveformPipeline::Cleanup() {
   if (pipeline_) {
     GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(pipeline_));
     if (bus) {
-      gst_bus_set_sync_handler(bus, nullptr, nullptr, nullptr);
+      // The streaming threads leave when the pipeline is stopped below, so the handler for the I/O priority is kept, the threads go back to the thread pool, which playback also uses.
+      gst_bus_set_sync_handler(bus, GstStreamingThreadIOPriorityBusSyncHandler, GINT_TO_POINTER(static_cast<int>(Utilities::IoPriority::IOPRIO_CLASS_IDLE)), nullptr);
       gst_object_unref(bus);
     }
 

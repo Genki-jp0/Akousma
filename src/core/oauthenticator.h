@@ -72,7 +72,7 @@ class OAuthenticator : public QObject {
   qint64 expires_in() const { return expires_in_; }
   QString country_code() const { return country_code_; }
   quint64 user_id() const { return user_id_; }
-  bool authenticated() const { return !token_type_.isEmpty() && !access_token_.isEmpty(); }
+  bool authenticated() const;
   // True from Authenticate() until the redirect of that login is accepted, the login times out or a new one is started.
   bool login_pending() const { return !state_.isEmpty(); }
 
@@ -85,6 +85,10 @@ class OAuthenticator : public QObject {
   // The URL is ignored unless it matches the redirect URL and has the state of the pending login.
   void ExternalAuthorizationUrlReceived(const QUrl &request_url);
 
+  // Stops the login and the token requests for good, for when the service exits, since a new service for the same settings can be logged in since.
+  // Afterwards no requests are sent and the settings are not changed, also not when the session is cleared, but the session saved in the settings is kept.
+  void Stop();
+
   // Requests a new access token with the refresh token, for when the server rejected the access token.
   // Returns false if there is no refresh token, so the session can't be refreshed.
   bool RefreshAccessToken();
@@ -94,6 +98,7 @@ class OAuthenticator : public QObject {
   using ParamList = QList<Param>;
 
   QString GrantType() const;
+  bool AccessTokenExpired() const;
   void StartRefreshLoginTimer();
   void ScheduleRefreshRetry();
   void AbortReplies();
@@ -149,6 +154,7 @@ class OAuthenticator : public QObject {
   quint64 user_id_;
 
   bool refresh_in_progress_;
+  bool stopped_;
   qint64 refresh_retry_interval_;
 
   QList<QNetworkReply*> replies_;

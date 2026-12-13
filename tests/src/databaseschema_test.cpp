@@ -161,6 +161,68 @@ TEST(DatabaseSchemaTest, SongIdsAreKeptAndNotReused) {
 
 }
 
+// Both forks assigned a different migration to version 31.
+TEST(DatabaseSchemaTest, Akousma31KeepsSongIdsAndAddsDeviceCoverOptions) {
+
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const QString filename = dir.filePath(u"akousma.db"_s);
+  ASSERT_EQ(DatabaseHealth::State::Ok, OpenWithDatabase(filename));
+
+  ASSERT_EQ(QString(), Exec(filename, QStringList()
+                                          << u"ALTER TABLE devices DROP COLUMN albumcover_copy"_s
+                                          << u"ALTER TABLE devices DROP COLUMN albumcover_type"_s
+                                          << u"ALTER TABLE devices DROP COLUMN albumcover_max_size"_s
+                                          << u"INSERT INTO devices (unique_id) VALUES ('device')"_s
+                                          << u"INSERT INTO songs (rowid, title, url) VALUES (10, 'Deleted', 'file:///music/deleted.flac')"_s
+                                          << u"DELETE FROM songs"_s
+                                          << u"UPDATE schema_version SET version = 31"_s));
+
+  ASSERT_EQ(DatabaseHealth::State::Ok, OpenWithDatabase(filename));
+  EXPECT_EQ(Database::kSchemaVersion, DatabaseHealth::ProbeFile(filename).schema_version);
+  const QList<QVariantList> options = Select(filename, u"SELECT albumcover_copy, albumcover_type, albumcover_max_size FROM devices WHERE unique_id = 'device'"_s);
+  ASSERT_EQ(1, options.count());
+  EXPECT_EQ((QVariantList() << 1 << 0 << 0), options.first());
+  ASSERT_EQ(QString(), Exec(filename, QStringList() << u"INSERT INTO songs (title, url) VALUES ('New', 'file:///music/new.flac')"_s));
+  const QList<QVariantList> ids = Select(filename, u"SELECT rowid FROM songs"_s);
+  ASSERT_EQ(1, ids.count());
+  EXPECT_EQ(11, ids.first().value(0).toInt());
+
+}
+
+TEST(DatabaseSchemaTest, Strawberry31KeepsDeviceCoverOptionsAndAddsSongIds) {
+
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const QString filename = dir.filePath(u"akousma.db"_s);
+  ASSERT_EQ(DatabaseHealth::State::Ok, OpenWithDatabase(filename));
+
+  const QList<QVariantList> original = Select(filename, u"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'songs'"_s);
+  ASSERT_EQ(1, original.count());
+  QString legacy = original.first().value(0).toString();
+  legacy.replace(u"rowid INTEGER PRIMARY KEY AUTOINCREMENT,"_s, QString());
+  ASSERT_EQ(QString(), Exec(filename, QStringList()
+                                          << u"DROP VIEW duplicated_songs"_s
+                                          << u"DROP TABLE songs"_s
+                                          << legacy
+                                          << u"INSERT INTO songs (rowid, title, url) VALUES (7, 'Kept', 'file:///music/kept.flac')"_s
+                                          << u"INSERT INTO devices (unique_id, albumcover_copy, albumcover_type, albumcover_max_size) VALUES ('device', 0, 2, 600)"_s
+                                          << u"UPDATE schema_version SET version = 31"_s));
+
+  ASSERT_EQ(DatabaseHealth::State::Ok, OpenWithDatabase(filename));
+  EXPECT_EQ(Database::kSchemaVersion, DatabaseHealth::ProbeFile(filename).schema_version);
+  const QList<QVariantList> options = Select(filename, u"SELECT albumcover_copy, albumcover_type, albumcover_max_size FROM devices WHERE unique_id = 'device'"_s);
+  ASSERT_EQ(1, options.count());
+  EXPECT_EQ((QVariantList() << 0 << 2 << 600), options.first());
+  ASSERT_EQ(QString(), Exec(filename, QStringList()
+                                          << u"DELETE FROM songs WHERE rowid = 7"_s
+                                          << u"INSERT INTO songs (title, url) VALUES ('New', 'file:///music/new.flac')"_s));
+  const QList<QVariantList> ids = Select(filename, u"SELECT rowid FROM songs"_s);
+  ASSERT_EQ(1, ids.count());
+  EXPECT_EQ(8, ids.first().value(0).toInt());
+
+}
+
 // A new database has the same songs table as an updated one.
 TEST(DatabaseSchemaTest, NewDatabaseHasSongIds) {
 

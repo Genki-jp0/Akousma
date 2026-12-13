@@ -42,7 +42,7 @@
 #include "core/taskmanager.h"
 #include "core/song.h"
 #include "collection/collectionbackend.h"
-#include "tagreader/tagreaderclient.h"
+#include "tagger/taggerclient.h"
 #include "wpdmetadata.h"
 #include "wpdconnection.h"
 #include "wpdloader.h"
@@ -63,11 +63,11 @@ constexpr qint64 kProgressLogMsec = 10000;
 constexpr quint64 kProgressMax = 1000;
 }  // namespace
 
-WpdLoader::WpdLoader(const QUrl &url, const SharedPtr<TaskManager> task_manager, const SharedPtr<TagReaderClient> tagreader_client, const SharedPtr<CollectionBackend> backend, QObject *parent)
+WpdLoader::WpdLoader(const QUrl &url, const SharedPtr<TaskManager> task_manager, const SharedPtr<TaggerClient> tagger_client, const SharedPtr<CollectionBackend> backend, QObject *parent)
     : QObject(parent),
       url_(url),
       task_manager_(task_manager),
-      tagreader_client_(tagreader_client),
+      tagger_client_(tagger_client),
       backend_(backend),
       original_thread_(thread()),
       abort_(false) {}
@@ -239,14 +239,14 @@ bool WpdLoader::TryLoad(const int task_id) {
     if (!song.is_valid()) return true;
 
     // No metadata from the device (some players and phones): read the tags from the start of the file.
-    if (info.title.isEmpty() && info.artist.isEmpty() && info.album.isEmpty() && tagreader_client_) {
+    if (info.title.isEmpty() && info.artist.isEmpty() && info.album.isEmpty() && tagger_client_) {
       const QString suffix = QFileInfo(song.basefilename()).suffix();
       QTemporaryFile temp_file(QDir::tempPath() + u"/akousma-wpd-XXXXXX."_s + suffix);
       if (temp_file.open()) {
         temp_file.close();
         if (connection->DownloadHead(info.object_id, temp_file.fileName(), kTagReadBytes)) {
           Song tags;
-          if (tagreader_client_->ReadFileBlocking(temp_file.fileName(), &tags).success() && tags.is_valid()) {
+          if (tagger_client_->ReadFileBlocking(temp_file.fileName(), tags).success() && tags.is_valid()) {
             if (!tags.title().isEmpty()) song.set_title(tags.title());
             song.set_artist(tags.artist());
             song.set_albumartist(tags.albumartist());

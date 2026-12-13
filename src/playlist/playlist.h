@@ -47,7 +47,7 @@
 
 #include "includes/shared_ptr.h"
 #include "core/song.h"
-#include "tagreader/tagreaderclient.h"
+#include "tagger/taggerclient.h"
 #include "covermanager/albumcoverloaderresult.h"
 #include "playlistitem.h"
 #include "playlistsequence.h"
@@ -95,7 +95,7 @@ class Playlist : public QAbstractListModel {
                     const SharedPtr<UrlHandlers> url_handlers,
                     const SharedPtr<PlaylistBackend> playlist_backend,
                     const SharedPtr<CollectionBackend> collection_backend,
-                    const SharedPtr<TagReaderClient> tagreader_client,
+                    const SharedPtr<TaggerClient> tagger_client,
                     const int id,
                     const QString &special_type = QString(),
                     const bool favorite = false,
@@ -257,6 +257,10 @@ class Playlist : public QAbstractListModel {
 
   QUndoStack *undo_stack() const { return undo_stack_; }
 
+  // Rows removed in several parts, like the ranges of a selection, are undone as one step, the parts are removed between these calls.
+  void BeginRemoveItemsUndoStep(const int count);
+  void EndRemoveItemsUndoStep();
+
   bool scrobbled() const { return scrobbled_; }
   void set_scrobbled(const bool state) { scrobbled_ = state; }
   qint64 scrobble_point_nanosec() const { return scrobble_point_; }
@@ -325,6 +329,11 @@ class Playlist : public QAbstractListModel {
 
   void ReloadItem(const QPersistentModelIndex &idx, PlaylistItemPtr item, const bool saved = false, const quint64 save_generation = -1, const Song &fallback_metadata = Song());
 
+  // Writes the value of the column to the file of the song in the row, like when renumbering tracks.
+  // The other tags are read from the file when writing, so tags changed in the file since the song was added to the playlist are not overwritten.
+  // Returns false when the song is not a local file, or the value can't be set for the column.
+  bool SaveColumnValue(const QModelIndex &idx, const Column column, const QVariant &value);
+
   // Saves the changes waiting for the save timer now, used when exiting, since the timer would fire after the playlist backend exited.
   // Changes made while restoring are saved when the playlist is restored, wait for RestoreDone() when is_restoring() is true.
   void SavePending();
@@ -365,7 +374,7 @@ class Playlist : public QAbstractListModel {
   void RestoreDone();
   void CurrentSongChanged(const Song &metadata);
   void CurrentSongMetadataChanged(const Song &metadata);
-  void EditingFinished(const int playlist_id, const QModelIndex idx);
+  void EditingFinished(const int playlist_id, const QModelIndex idx, const QVariant &value);
   void PlayRequested(const QModelIndex idx, const Playlist::AutoScroll autoscroll);
   void MaybeAutoscroll(const Playlist::AutoScroll autoscroll);
 
@@ -430,7 +439,9 @@ class Playlist : public QAbstractListModel {
 
   void ClearCollectionItems();
 
-  void SaveItem(const QModelIndex &idx, PlaylistItemPtr item, const Song &song, const Song &pre_edit_metadata);
+  // Shows the edited song, and writes the edited value to the file, see SaveColumnValue().
+  // EditingFinished() is emitted for an edit in the playlist, not when the values are set from elsewhere.
+  void SaveItem(const QModelIndex &idx, PlaylistItemPtr item, const Column column, const QVariant &value, const Song &song, const Song &pre_edit_metadata, const bool editing_finished);
 
   // Tells the user that the playlist is locked, when songs were added to it.
   void EmitLockedError();
@@ -443,8 +454,8 @@ class Playlist : public QAbstractListModel {
   void TracksDequeued();
   void TracksEnqueued(const QModelIndex &parent_idx, const int begin, const int end);
   void QueueLayoutChanged();
-  void SaveItemComplete(TagReaderReplyPtr reply, const QPersistentModelIndex &idx, PlaylistItemPtr item, const quint64 save_generation, const Song &pre_edit_metadata);
-  void ReloadItemComplete(const QPersistentModelIndex &idx, PlaylistItemPtr item, const Song &new_metadata, const bool saved, const quint64 save_generation, const Song &fallback_metadata);
+  void SaveItemComplete(TaggerReplyPtr reply, const QPersistentModelIndex &idx, PlaylistItemPtr item, const quint64 save_generation, const Song &pre_edit_metadata);
+  void ReloadItemComplete(const QPersistentModelIndex &idx, PlaylistItemPtr item, const Song &new_metadata, const quint64 save_generation, const Song &fallback_metadata);
   void ItemsLoaded();
   void ForceScheduleSave();
   void ScheduleSaveItem(const PlaylistItemPtr &item);
@@ -463,7 +474,7 @@ class Playlist : public QAbstractListModel {
   const SharedPtr<UrlHandlers> url_handlers_;
   const SharedPtr<PlaylistBackend> playlist_backend_;
   const SharedPtr<CollectionBackend> collection_backend_;
-  const SharedPtr<TagReaderClient> tagreader_client_;
+  const SharedPtr<TaggerClient> tagger_client_;
 
   int id_;
   QString ui_path_;
@@ -509,6 +520,8 @@ class Playlist : public QAbstractListModel {
   bool ignore_sorting_;
 
   QUndoStack *undo_stack_;
+  int remove_items_undo_step_depth_;
+  bool clear_undo_stack_;
 
   ColumnAlignmentMap column_alignments_;
 

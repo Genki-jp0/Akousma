@@ -147,6 +147,8 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
 
   void Init();
   void Reset();
+  // Waits until the songs which are loaded are loaded, like before the tables are removed.
+  void WaitForLoadingSongs();
 
   void ReloadSettings();
 
@@ -193,7 +195,7 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
   static QString SortTextForNumber(const int number);
   static QString SortTextForSong(const Song &song);
   static QString SortTextForYear(const int year);
-  static QString SortTextForBitrate(const int bitrate);
+  static QString SortTextForAudioProperty(const int value);
   static QString SkipArticles(QString name);
   static bool IsSongTitleDataChanged(const Song &song1, const Song &song2);
   QString ContainerKey(const GroupBy group_by, const Song &song, bool &has_unique_album_identifier) const;
@@ -219,6 +221,7 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
 
   void AddReAddOrUpdate(const SongList &songs);
   void RemoveSongs(const SongList &songs);
+  void AlbumArtChanged(const SongList &songs);
 
   void ClearIconDiskCache();
 
@@ -237,6 +240,7 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
   void AddSongsInternal(const SongList &songs);
   void UpdateSongsInternal(const SongList &songs);
   void RemoveSongsInternal(const SongList &songs);
+  void RemoveSongNodes(const SongList &songs, QSet<CollectionItem*> &sort_text_containers);
   void RemoveSiblingNodes(CollectionItem *parent, QList<CollectionItem*> nodes);
   void DispatchUpdate(const CollectionModelUpdate &update);
 
@@ -265,6 +269,7 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
   // Runs in a thread pool, so it doesn't use the model, which can be deleted while the songs are loaded.
   static SongList LoadSongsFromSql(const SharedPtr<CollectionBackend> backend);
 
+  static QString EscapedContainerKey(const QString &key);
   static QString DividerKey(const GroupBy group_by, const Song &song, const QString &sort_text);
   static QString DividerDisplayText(const GroupBy group_by, const QString &key);
 
@@ -275,6 +280,14 @@ class CollectionModel : public SimpleTreeModel<CollectionItem> {
   QVariant AlbumIcon(CollectionItem *item);
   const QPixmap &NoCoverPixmap();
   void ClearItemPixmapCache(CollectionItem *item);
+  void AddAlbumParents(const CollectionItem *item, QList<CollectionItem*> &album_parents) const;
+  void UpdateContainerSortTexts(const CollectionItem *item, const Song &old_song, QList<CollectionItem*> &changed_containers, QSet<QString> &previous_divider_keys);
+  QString ContainerSortText(const CollectionItem *container, const Song &song, QString &divider_key) const;
+  void SetContainerSortText(CollectionItem *container, const QString &sort_text, const QString &divider_key, QList<CollectionItem*> &changed_containers, QSet<QString> &previous_divider_keys);
+  void UpdateContainerSortTextFromSongs(CollectionItem *container, QList<CollectionItem*> &changed_containers, QSet<QString> &previous_divider_keys);
+  void UpdateContainerSortTextsFromSongs(const QSet<CollectionItem*> &containers);
+  void RemoveUnusedDividers(const QSet<QString> &divider_keys);
+  void ClearAlbumIcons(const QList<CollectionItem*> &album_parents);
   static qint64 MaximumCacheSize(Settings *s, const char *size_id, const char *size_unit_id, const qint64 cache_size_default);
 
  private Q_SLOTS:

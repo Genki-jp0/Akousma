@@ -39,7 +39,7 @@
 
 class QThread;
 class TaskManager;
-class TagReaderClient;
+class TaggerClient;
 class CollectionBackend;
 class WpdConnection;
 
@@ -48,7 +48,7 @@ class WpdLoader : public QObject {
   Q_OBJECT
 
  public:
-  explicit WpdLoader(const QUrl &url, const SharedPtr<TaskManager> task_manager, const SharedPtr<TagReaderClient> tagreader_client, const SharedPtr<CollectionBackend> backend, QObject *parent = nullptr);
+  explicit WpdLoader(const QUrl &url, const SharedPtr<TaskManager> task_manager, const SharedPtr<TaggerClient> tagger_client, const SharedPtr<CollectionBackend> backend, QObject *parent = nullptr);
   ~WpdLoader() override;
 
   // Thread safe: stops loading as soon as possible, also in the middle of a call to the device (it's cancelled).
@@ -76,7 +76,7 @@ class WpdLoader : public QObject {
  private:
   QUrl url_;
   SharedPtr<TaskManager> task_manager_;
-  SharedPtr<TagReaderClient> tagreader_client_;
+  SharedPtr<TaggerClient> tagger_client_;
   SharedPtr<CollectionBackend> backend_;
   QThread *original_thread_;
   std::atomic<bool> abort_;

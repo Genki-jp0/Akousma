@@ -21,17 +21,27 @@
 
 #include "gtest_include.h"
 
+#include <QApplication>
+#include <QHeaderView>
+#include <QModelIndex>
+#include <QWidget>
 #include <QColor>
+#include <QPalette>
 #include <QImage>
 #include <QMetaObject>
 #include <QString>
 #include <QTest>
 #include <QTimeLine>
 #include <QUrl>
+#include <QItemSelectionModel>
+#include <QItemSelection>
+#include <QStringList>
+#include <QUndoStack>
 
 #include "core/settings.h"
 #include "core/song.h"
 #include "constants/appearancesettings.h"
+#include "constants/playlistsettings.h"
 #include "covermanager/albumcoverimageresult.h"
 #include "covermanager/albumcoverloaderresult.h"
 #include "playlist/playlist.h"
@@ -58,6 +68,7 @@ class PlaylistViewTest : public ::testing::Test {
 
   void TearDown() override {
     Settings().remove(QLatin1String(AppearanceSettings::kSettingsGroup));
+    Settings().remove(QLatin1String(PlaylistSettings::kSettingsGroup));
   }
 
   // The view needs a playlist when it's shown.
@@ -103,6 +114,42 @@ class PlaylistViewTest : public ::testing::Test {
 
   static bool IsRed(const QColor &color) { return color.red() > color.green() + 100; }
   static bool IsGreen(const QColor &color) { return color.green() > color.red() + 100; }
+
+  // A song which can be edited in the playlist, and a CUE track, which can't be edited.
+  static Song MakeEditableSong(const QString &title) {
+    Song song(Song::Source::LocalFile);
+    song.Init(title, u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl::fromLocalFile(u"/music/"_s + title + u".flac"_s));
+    song.set_filetype(Song::FileType::FLAC);
+    return song;
+  }
+
+  static Song MakeCueSong(const QString &title) {
+    Song song = MakeEditableSong(title);
+    song.set_cue_path(u"/music/"_s + title + u".cue"_s);
+    return song;
+  }
+
+  // Only the title, artist and length columns are shown, the length can't be edited.
+  static void ShowOnlyTitleArtistAndLength(PlaylistView *view) {
+    QHeaderView *header = view->header();
+    for (int column = 0; column < header->count(); ++column) {
+      const Playlist::Column playlist_column = static_cast<Playlist::Column>(column);
+      header->setSectionHidden(column, playlist_column != Playlist::Column::Title && playlist_column != Playlist::Column::Artist && playlist_column != Playlist::Column::Length);
+    }
+  }
+
+  // Starts editing the cell, and returns the editor.
+  static QWidget *Edit(PlaylistView *view, const QModelIndex &idx) {
+    view->setCurrentIndex(idx);
+    view->edit(idx);
+    return view->indexWidget(idx);
+  }
+
+  // The current cell is edited when it has an editor, the editor is removed when editing ends.
+  static bool IsEditing(PlaylistView *view) {
+    return view->indexWidget(view->currentIndex()) != nullptr;
+  }
 };
 
 // Regression test: when playback was stopped while the window was minimized, the cover of the album played before was shown before the cover of the next album, since the scaled cover is only updated when it's painted.
@@ -176,3 +223,166 @@ TEST_F(PlaylistViewTest, CoverChangedAgainBeforePaintKeepsFadingFromShownCover) 
 }
 
 }  // namespace
+
+// Regression test: the current track bar was created when the palette changed, also when the row height wasn't known yet, so the bar was created without pixmaps.
+// When the bar was disabled, the row height was set when the current row was drawn without the bar, so when the bar was enabled, it was drawn with the empty pixmaps.
+TEST_F(PlaylistViewTest, CurrentTrackBarDrawnAfterPaletteChange) {
+
+  {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kShowBars, false);
+    s.setValue(PlaylistSettings::kGlowEffect, false);
+    s.endGroup();
+  }
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeSong(u"Album"_s));
+  playlist.set_current_row(0);
+
+  const QPalette original_palette = QApplication::palette();
+  PlaylistView view;
+  // The bar is colored with the highlight color of the application palette.
+  QPalette palette = original_palette;
+  palette.setColor(QPalette::Highlight, Qt::red);
+  QApplication::setPalette(palette);
+
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) {
+    QApplication::setPalette(original_palette);
+    return;
+  }
+
+  // The selection is drawn with the highlight color too.
+  view.selectionModel()->clear();
+
+  // Returns true when the current row has the color of the bar.
+  const auto row_has_bar = [&view, &playlist]() {
+    const QRect row_rect = view.visualRect(playlist.filter()->index(0, 0));
+    const QImage image = view.viewport()->grab().toImage();
+    const qreal device_pixel_ratio = image.devicePixelRatio();
+    const int y = static_cast<int>(row_rect.center().y() * device_pixel_ratio);
+    for (int x = 0; x < image.width(); ++x) {
+      if (IsRed(image.pixelColor(x, y))) return true;
+    }
+    return false;
+  };
+
+  EXPECT_FALSE(row_has_bar());
+
+  {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kShowBars, true);
+    s.endGroup();
+  }
+  view.ReloadSettings();
+  EXPECT_TRUE(row_has_bar());
+
+  QApplication::setPalette(original_palette);
+
+}
+
+// Regression test: the columns which can be edited were taken from the first row, when it couldn't be edited, like a CUE track, pressing Tab while editing another row crashed.
+TEST_F(PlaylistViewTest, TabMovesToNextEditableColumnWhenFirstRowCantBeEdited) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeCueSong(u"CUE track"_s) << MakeEditableSong(u"Song"_s));
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  ShowOnlyTitleArtistAndLength(&view);
+
+  const QModelIndex title_idx = playlist.filter()->index(1, static_cast<int>(Playlist::Column::Title));
+  const QModelIndex artist_idx = playlist.filter()->index(1, static_cast<int>(Playlist::Column::Artist));
+
+  QWidget *editor = Edit(&view, title_idx);
+  ASSERT_NE(editor, nullptr);
+  QTest::keyClick(editor, Qt::Key_Tab);
+  EXPECT_EQ(view.currentIndex(), artist_idx);
+  EXPECT_TRUE(IsEditing(&view));
+
+  editor = view.indexWidget(artist_idx);
+  ASSERT_NE(editor, nullptr);
+  QTest::keyClick(editor, Qt::Key_Backtab, Qt::ShiftModifier);
+  EXPECT_EQ(view.currentIndex(), title_idx);
+  EXPECT_TRUE(IsEditing(&view));
+
+}
+
+// Tab in the last editable column continues in the next row, when that row can't be edited, editing ends.
+TEST_F(PlaylistViewTest, TabEndsEditingBeforeRowWhichCantBeEdited) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeCueSong(u"First CUE track"_s) << MakeEditableSong(u"First song"_s) << MakeEditableSong(u"Second song"_s) << MakeCueSong(u"Second CUE track"_s));
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  ShowOnlyTitleArtistAndLength(&view);
+
+  // From the last editable column of a row to the first editable column of the next row, and back.
+  QWidget *editor = Edit(&view, playlist.filter()->index(1, static_cast<int>(Playlist::Column::Artist)));
+  ASSERT_NE(editor, nullptr);
+  QTest::keyClick(editor, Qt::Key_Tab);
+  const QModelIndex second_song_title_idx = playlist.filter()->index(2, static_cast<int>(Playlist::Column::Title));
+  EXPECT_EQ(view.currentIndex(), second_song_title_idx);
+  EXPECT_TRUE(IsEditing(&view));
+
+  editor = view.indexWidget(second_song_title_idx);
+  ASSERT_NE(editor, nullptr);
+  QTest::keyClick(editor, Qt::Key_Backtab, Qt::ShiftModifier);
+  EXPECT_EQ(view.currentIndex(), playlist.filter()->index(1, static_cast<int>(Playlist::Column::Artist)));
+  EXPECT_TRUE(IsEditing(&view));
+
+  // The next row is a CUE track.
+  editor = Edit(&view, playlist.filter()->index(2, static_cast<int>(Playlist::Column::Artist)));
+  ASSERT_NE(editor, nullptr);
+  QTest::keyClick(editor, Qt::Key_Tab);
+  EXPECT_FALSE(IsEditing(&view));
+
+  // The previous row is a CUE track.
+  editor = Edit(&view, playlist.filter()->index(1, static_cast<int>(Playlist::Column::Title)));
+  ASSERT_NE(editor, nullptr);
+  QTest::keyClick(editor, Qt::Key_Backtab, Qt::ShiftModifier);
+  EXPECT_FALSE(IsEditing(&view));
+
+}
+
+// The ranges of a selection are removed separately, they're undone as one step, but not together with an earlier removal.
+TEST_F(PlaylistViewTest, RemoveSelectedIsOneUndoStep) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (const QString &album : {u"One"_s, u"Two"_s, u"Three"_s, u"Four"_s, u"Five"_s, u"Six"_s}) songs << MakeSong(album);
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  const auto albums = [&playlist]() {
+    QStringList ret;
+    for (int row = 0; row < playlist.rowCount(); ++row) ret << playlist.item_at(row)->EffectiveMetadata().album();
+    return ret;
+  };
+
+  // An earlier removal.
+  ASSERT_TRUE(playlist.removeRows(5, 1));
+
+  QItemSelection selection;
+  selection.select(playlist.filter()->index(0, 0), playlist.filter()->index(0, 0));
+  selection.select(playlist.filter()->index(2, 0), playlist.filter()->index(3, 0));
+  view.selectionModel()->select(selection, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+  view.RemoveSelected();
+  ASSERT_EQ(QStringList() << u"Two"_s << u"Five"_s, albums());
+
+  ASSERT_TRUE(playlist.undo_stack()->canUndo());
+  EXPECT_EQ(u"remove 3 songs"_s, playlist.undo_stack()->undoText());
+  playlist.undo_stack()->undo();
+  EXPECT_EQ(QStringList() << u"One"_s << u"Two"_s << u"Three"_s << u"Four"_s << u"Five"_s, albums());
+
+  ASSERT_TRUE(playlist.undo_stack()->canUndo());
+  EXPECT_EQ(u"remove 1 songs"_s, playlist.undo_stack()->undoText());
+  playlist.undo_stack()->undo();
+  EXPECT_EQ(QStringList() << u"One"_s << u"Two"_s << u"Three"_s << u"Four"_s << u"Five"_s << u"Six"_s, albums());
+
+}

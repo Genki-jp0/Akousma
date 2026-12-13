@@ -53,6 +53,16 @@ class BoomAnalyzer : public AnalyzerBase {
 
  protected:
   void resizeEvent(QResizeEvent *e) override;
+  void paletteChange() override;
+
+  // The height of a bar for a value of the spectrum.
+  virtual double BarHeight(const float value) const;
+
+  // Moves the bars and peaks to the heights of the spectrum, which is interpolated to the bands, the bars fall slowly and the peaks fall faster and faster.
+  void UpdateHeights();
+
+  // Draws the bars and peaks with their current heights on the canvas.
+  virtual void DrawCanvas();
 
   static const int kColumnWidth;
   static const int kMaxBandCount;
@@ -60,7 +70,6 @@ class BoomAnalyzer : public AnalyzerBase {
 
   int bands_;
   Scope scope_;
-  QColor fg_;
 
   double K_barHeight_, F_peakSpeed_, F_;
 

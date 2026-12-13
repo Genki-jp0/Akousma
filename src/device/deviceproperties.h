@@ -60,6 +60,7 @@ class DeviceProperties : public QDialog {
  private:
   void UpdateHardwareInfo();
   void AddHardwareInfo(const int row, const QString &key, const QString &value);
+  void LoadAlbumCoverOptions();
   // Shows the transcode settings of the device too when reset is true (when the dialog is opened), not when the device
   // only changed, so what the user picked stays.
   void UpdateFormats(const bool reset);
@@ -70,6 +71,7 @@ class DeviceProperties : public QDialog {
   void ModelChanged();
   void OpenDevice();
   void UpdateFormatsTimeout();
+  void AlbumCoverCopyToggled(const bool checked);
 
  private:
   Ui_DeviceProperties *ui_;

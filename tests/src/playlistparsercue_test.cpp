@@ -129,8 +129,9 @@ TEST_F(PlaylistParserCueTest, PLSTrackAfterFile) {
   ASSERT_EQ(1, songs.count());
   EXPECT_EQ(2, songs[0].track());
   EXPECT_EQ(MakeCueSong(2).beginning_nanosec(), songs[0].beginning_nanosec());
-  EXPECT_EQ(u"Other title"_s, songs[0].title());
-  EXPECT_EQ(7 * 1'000'000'000LL, songs[0].length_nanosec());
+  // The song is in the collection, so it keeps the title and length from the collection, the length in whole seconds would cut the CUE track.
+  EXPECT_EQ(MakeCueSong(2).title(), songs[0].title());
+  EXPECT_EQ(MakeCueSong(2).length_nanosec(), songs[0].length_nanosec());
 
 }
 
@@ -146,6 +147,24 @@ TEST_F(PlaylistParserCueTest, M3UTrackTagIsNotMetadata) {
 
   ASSERT_EQ(1, songs.count());
   EXPECT_EQ(2, songs[0].track());
+  EXPECT_EQ(MakeCueSong(2).length_nanosec(), songs[0].length_nanosec());
+
+}
+
+// The metadata in the playlist doesn't replace the metadata of collection songs, like with the other playlist formats.
+TEST_F(PlaylistParserCueTest, M3UMetadataDoesNotReplaceCollectionMetadata) {
+
+  M3UParser parser(nullptr, backend_);
+  QByteArray data = "#EXTM3U\n#EXTINF:5,Other Artist - Other Title\n#EXTSTRAWBERRYTRACK:2\n/music/album.flac\n";
+  QBuffer buffer(&data);
+  ASSERT_TRUE(buffer.open(QIODevice::ReadOnly));
+
+  const SongList songs = parser.Load(&buffer, QString(), QDir(u"/music"_s), true).songs;
+
+  ASSERT_EQ(1, songs.count());
+  EXPECT_EQ(Song::Source::Collection, songs[0].source());
+  EXPECT_EQ(u"Artist"_s, songs[0].artist());
+  EXPECT_EQ(u"Title 2"_s, songs[0].title());
   EXPECT_EQ(MakeCueSong(2).length_nanosec(), songs[0].length_nanosec());
 
 }

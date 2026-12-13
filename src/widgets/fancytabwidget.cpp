@@ -36,6 +36,7 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QPixmap>
+#include <QSizeF>
 #include <QPixmapCache>
 #include <QLayout>
 #include <QContextMenuEvent>
@@ -45,7 +46,8 @@
 #include "fancytabbar.h"
 #include "fancytabdata.h"
 #include "utilities/colorutils.h"
-#include "core/stylehelper.h"
+#include "utilities/styleutils.h"
+#include "includes/qt_blurimage.h"
 #include "core/settings.h"
 #include "constants/appearancesettings.h"
 
@@ -143,7 +145,7 @@ void FancyTabWidget::ReloadSettings() {
   bg_mode_ = static_cast<int>(AppearanceSettings::TabBarBackgroundFromSetting(s.value(AppearanceSettings::kTabBarBackground, static_cast<int>(AppearanceSettings::kDefaultTabBarBackground)).toInt()));
   bg_gradient_custom_colors_ = s.value(AppearanceSettings::kTabBarGradientCustomColors, AppearanceSettings::kDefaultTabBarGradientCustomColors).toBool();
   bg_gradient_start_color_ = s.value(AppearanceSettings::kTabBarGradientStartColor, bg_color_.lighter(117)).value<QColor>();
-  bg_gradient_end_color_ = s.value(AppearanceSettings::kTabBarGradientEndColor, StyleHelper::shadowColor(false).darker(109)).value<QColor>();
+  bg_gradient_end_color_ = s.value(AppearanceSettings::kTabBarGradientEndColor, Utilities::StyleShadowColor().darker(109)).value<QColor>();
   bg_gradient_direction_ = s.value(AppearanceSettings::kTabBarGradientDirection, static_cast<int>(AppearanceSettings::kDefaultTabBarGradientDirection)).toInt();
   bg_image_filename_ = s.value(AppearanceSettings::kTabBarImage).toString();
   bg_image_position_ = s.value(AppearanceSettings::kTabBarImagePosition, AppearanceSettings::kDefaultTabBarImagePosition).toInt();
@@ -160,8 +162,17 @@ void FancyTabWidget::ReloadSettings() {
   UpdateBackgroundGraphics();
   UpdateBackgroundImage();
 
+  UpdateIconSize();
+
+  update();
+  TabBarUpdateGeometry();
+
+}
+
+void FancyTabWidget::UpdateIconSize() {
+
 #ifndef Q_OS_MACOS
-  if (mode() == Mode::LargeSidebar) {
+  if (mode_ == Mode::LargeSidebar || mode_ == Mode::IconsSidebar) {
     setIconSize(QSize(iconsize_largesidebar_, iconsize_largesidebar_));
   }
   else {
@@ -169,12 +180,23 @@ void FancyTabWidget::ReloadSettings() {
   }
 #endif
 
-  update();
-  TabBarUpdateGeometry();
-
 }
 
-void FancyTabWidget::SetMode(const Mode mode) {
+void FancyTabWidget::SetMode(Mode mode) {
+
+  switch (mode) {
+    case Mode::LargeSidebar:
+    case Mode::SmallSidebar:
+    case Mode::Tabs:
+    case Mode::IconOnlyTabs:
+    case Mode::PlainSidebar:
+    case Mode::IconsSidebar:
+      break;
+    case Mode::None:
+    default:
+      mode = Mode::LargeSidebar;
+      break;
+  }
 
   const Mode previous_mode = mode_;
 
@@ -187,14 +209,7 @@ void FancyTabWidget::SetMode(const Mode mode) {
     setTabPosition(QTabWidget::West);
   }
 
-#ifndef Q_OS_MACOS
-  if (mode_ == Mode::LargeSidebar || mode_ == Mode::IconsSidebar) {
-    setIconSize(QSize(iconsize_largesidebar_, iconsize_largesidebar_));
-  }
-  else {
-    setIconSize(QSize(iconsize_smallsidebar_, iconsize_smallsidebar_));
-  }
-#endif
+  UpdateIconSize();
 
   if ((previous_mode == Mode::IconOnlyTabs || previous_mode == Mode::IconsSidebar) && (mode != Mode::IconOnlyTabs && mode != Mode::IconsSidebar)) {
     for (int i = 0; i < count(); ++i) {
@@ -268,11 +283,20 @@ bool FancyTabWidget::DisableTab(QWidget *widget_view) {
 
 }
 
-void FancyTabWidget::AddSpacer() {
+bool FancyTabWidget::RemoveTab(QWidget *widget_view) {
 
-  QWidget *spacer = new QWidget(this);
-  const int idx = insertTab(count(), spacer, QIcon(), QString());
-  setTabEnabled(idx, false);
+  if (!tabs_.contains(widget_view)) return false;
+  FancyTabData *tab = tabs_.take(widget_view);
+
+  const int idx = QTabWidget::indexOf(tab->page());
+  if (idx >= 0) removeTab(idx);
+
+  // The page owns the widget, so it's taken out of it before the page is deleted.
+  widget_view->setParent(nullptr);
+  delete tab->page();
+  delete tab;
+
+  return true;
 
 }
 
@@ -381,13 +405,15 @@ void FancyTabWidget::paintEvent(QPaintEvent *pe) {
 
   const BackgroundOptions options = CurrentBackgroundOptions();
 
+  const qreal device_pixel_ratio = devicePixelRatioF();
   QString key = QString::asprintf("mh_vertical %d %d %d %d %d", backgroundRect.width(), backgroundRect.height(), options.color.rgb(), (options.gradient ? 1 : 0), (options.graphics.isNull() ? 0 : static_cast<int>(options.graphics.cacheKey() & 0xffffff)));
   key += QString::asprintf(" %d %d %u %u %d %lld %d %d %d %d %d %d %d %d %d", options.mode, (options.gradient_custom_colors ? 1 : 0), options.gradient_start_color.rgba(), options.gradient_end_color.rgba(), options.gradient_direction, static_cast<long long>(options.image.cacheKey()), options.image_position, options.image_max_size, (options.image_stretch ? 1 : 0), (options.image_keep_aspect_ratio ? 1 : 0), (options.image_do_not_cut ? 1 : 0), (options.image_tile ? 1 : 0), options.image_opacity, (options.image_tint ? 1 : 0), (options.system_color ? 1 : 0));
   if (options.backdrop_alpha < 255) key += QString::asprintf(" backdrop %d", options.backdrop_alpha);
+  key += QStringLiteral(" %1 %2").arg(Utilities::StyleBaseColor().rgba()).arg(device_pixel_ratio);
 
   QPixmap pixmap;
   if (!QPixmapCache::find(key, &pixmap)) {
-    pixmap = RenderBackground(backgroundRect.size(), options);
+    pixmap = RenderBackground(backgroundRect.size(), options, device_pixel_ratio);
     QPixmapCache::insert(key, pixmap);
   }
 
@@ -435,10 +461,11 @@ QPixmap FancyTabWidget::BackgroundGraphics(const int mode) {
 }
 
 // Draws the sidebar background, also used for the previews in Settings > Appearance.
-QPixmap FancyTabWidget::RenderBackground(const QSize &size, const BackgroundOptions &options) {
+QPixmap FancyTabWidget::RenderBackground(const QSize &size, const BackgroundOptions &options, const qreal device_pixel_ratio) {
 
   const QRect backgroundRect(QPoint(0, 0), size);
-  QPixmap pixmap(size);
+  QPixmap pixmap((QSizeF(size) * device_pixel_ratio).toSize());
+  pixmap.setDevicePixelRatio(device_pixel_ratio);
 
   const bool clementine = options.mode == static_cast<int>(AppearanceSettings::TabBarBackground::Clementine);
   // The plain gradient background and Clementine's background are always a gradient.
@@ -462,7 +489,7 @@ QPixmap FancyTabWidget::RenderBackground(const QSize &size, const BackgroundOpti
 
     QRect rect(0, 0, backgroundRect.width(), backgroundRect.height());
 
-    QColor shadow = StyleHelper::shadowColor(false);
+    QColor shadow = Utilities::StyleShadowColor();
     QLinearGradient grad(backgroundRect.topRight(), backgroundRect.topLeft());
     switch (static_cast<AppearanceSettings::TabBarGradientDirection>(clementine ? 0 : options.gradient_direction)) {
       case AppearanceSettings::TabBarGradientDirection::Horizontal:
@@ -475,7 +502,7 @@ QPixmap FancyTabWidget::RenderBackground(const QSize &size, const BackgroundOpti
         break;
     }
     // Clementine (src/widgets/stylehelper.cpp, verticalGradientHelper) uses the highlight color as it is, also when it is dark.
-    const QColor gradient_base = clementine && options.system_color ? StyleHelper::highlightColor() : options.color;
+    const QColor gradient_base = clementine && options.system_color ? Utilities::StyleHighlightColor() : options.color;
     QColor gradient_start = options.gradient_custom_colors ? options.gradient_start_color : gradient_base.lighter(117);
     QColor gradient_end = options.gradient_custom_colors ? options.gradient_end_color : shadow.darker(109);
     if (translucent && !options.gradient_custom_colors) {
@@ -485,13 +512,6 @@ QPixmap FancyTabWidget::RenderBackground(const QSize &size, const BackgroundOpti
     grad.setColorAt(0, gradient_start);
     grad.setColorAt(1, gradient_end);
     p.fillRect(rect, grad);
-
-    QColor light(255, 255, 255, 80);
-    p.setPen(light);
-    p.drawLine(rect.topRight() - QPoint(1, 0), rect.bottomRight() - QPoint(1, 0));
-    QColor dark(0, 0, 0, 90);
-    p.setPen(dark);
-    p.drawLine(rect.topLeft(), rect.bottomLeft());
 
   }
 
@@ -579,7 +599,7 @@ QPixmap FancyTabWidget::RenderBackground(const QSize &size, const BackgroundOpti
   p.setPen(dark);
   p.drawLine(backgroundRect.topLeft(), backgroundRect.bottomLeft());
 
-  p.setPen(StyleHelper::borderColor());
+  p.setPen(Utilities::StyleBorderColor());
   p.drawLine(backgroundRect.topRight(), backgroundRect.bottomRight());
 
   p.end();
@@ -604,7 +624,8 @@ void FancyTabWidget::addMenuItem(QActionGroup *group, const QString &text, Mode 
 
 void FancyTabWidget::contextMenuEvent(QContextMenuEvent *e) {
 
-  if (!QRect(mapToGlobal(pos()), tabBar()->size()).contains(e->globalPos())) {
+  // The menu is only shown for the tab bar, the position of the tab bar is in the coordinates of this widget, like the position of the event.
+  if (!tabBar()->geometry().contains(e->pos())) {
     QTabWidget::contextMenuEvent(e);
     return;
   }
@@ -627,7 +648,7 @@ void FancyTabWidget::contextMenuEvent(QContextMenuEvent *e) {
 
 QColor FancyTabWidget::DefaultTabbarBgColor() {
 
-  QColor color = StyleHelper::highlightColor();
+  QColor color = Utilities::StyleHighlightColor();
   if (Utilities::IsColorDark(color)) {
     color = color.lighter(130);
   }

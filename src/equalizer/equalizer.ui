@@ -59,7 +59,7 @@
    <item>
     <widget class="QCheckBox" name="enable_equalizer">
      <property name="toolTip">
-      <string>You need to restart playback for this setting to take affect.</string>
+      <string>You need to restart playback for this setting to take effect.</string>
      </property>
      <property name="text">
       <string>Enable equalizer</string>
@@ -83,7 +83,7 @@
    <item>
     <widget class="QCheckBox" name="enable_stereo_balancer">
      <property name="toolTip">
-      <string>You need to restart playback for this setting to take affect.</string>
+      <string>You need to restart playback for this setting to take effect.</string>
      </property>
      <property name="text">
       <string>Enable stereo balancer</string>

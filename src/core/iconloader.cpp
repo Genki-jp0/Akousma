@@ -56,7 +56,7 @@
 #include "logging.h"
 #include "standardpaths.h"
 #include "settings.h"
-#include "includes/iconmapper.h"
+#include "iconmapper.h"
 #include "iconloader.h"
 #include "appicon.h"
 #include "constants/appearancesettings.h"
@@ -621,10 +621,7 @@ QIcon IconLoader::LoadThemeIcon(const QString &name, const int fixed_size, const
 
   QIcon ret;
 
-  IconMapper::IconProperties icon_prop;
-  if (IconMapper::iconmapper_.contains(name)) {
-    icon_prop = IconMapper::iconmapper_[name];
-  }
+  IconMapper::IconProperties icon_prop = IconMapper::GetIconProperties(name);
   if (min_size != 0) icon_prop.min_size = min_size;
   if (max_size != 0) icon_prop.max_size = max_size;
   if (!icon_prop.allow_system_icon) return ret;

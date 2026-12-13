@@ -78,7 +78,7 @@ class LocalRedirectServer : public QTcpServer {
   void WriteTemplate(QTcpSocket *socket) const;
   static void WriteNotFound(QTcpSocket *socket);
   QUrl ParseUrlFromRequest(const QByteArray &request, QByteArray *method) const;
-  static bool IsRedirect(const QUrl &url);
+  bool IsRedirect(const QUrl &url) const;
   void CloseConnections();
 
  private:
@@ -89,6 +89,7 @@ class LocalRedirectServer : public QTcpServer {
   QString path_;
   QString expected_state_;
   QUrl url_;
+  QString state_;
   QUrl request_url_;
   // The request received so far on each connection, a request can arrive in several parts, and other connections than the redirect must not end it.
   QHash<QTcpSocket*, QByteArray> requests_;

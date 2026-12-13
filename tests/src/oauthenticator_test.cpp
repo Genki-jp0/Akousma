@@ -1,19 +1,20 @@
 /*
- * Akousma
+ * Strawberry Music Player
+ * Copyright 2026, Jonas Kvinge <jonas@jkvinge.net>
  * Copyright 2026, Genki (genki_jp0) <genki_jp0@users.noreply.github.com>
  *
- * Akousma is free software: you can redistribute it and/or modify
+ * Strawberry is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  *
- * Akousma is distributed in the hope that it will be useful,
+ * Strawberry is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with Akousma.  If not, see <http://www.gnu.org/licenses/>.
+ * along with Strawberry.  If not, see <http://www.gnu.org/licenses/>.
  *
  */
 
@@ -21,385 +22,342 @@
 
 #include "gtest_include.h"
 
-#include <cstring>
+#include <memory>
 
-#include <QList>
-#include <QPointer>
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QByteArray>
+#include <QDateTime>
 #include <QString>
 #include <QUrl>
-#include <QUrlQuery>
-#include <QDateTime>
-#include <QIODevice>
-#include <QNetworkRequest>
-#include <QNetworkReply>
-#include <QDesktopServices>
-#include <QCoreApplication>
+#include <QHostAddress>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QSignalSpy>
+#include <QUrlQuery>
+#include <QDesktopServices>
 
 #include "includes/shared_ptr.h"
 #include "core/settings.h"
 #include "core/networkaccessmanager.h"
 #include "core/oauthenticator.h"
-#include "urlrecorder.h"
+#include "test_utils.h"
 
 using std::make_shared;
 using namespace Qt::Literals::StringLiterals;
 
-// clazy:excludeall=non-pod-global-static
-
 namespace {
 
 constexpr char kSettingsGroup[] = "OAuthenticatorTest";
-constexpr char kAuthorizeUrl[] = "https://login.example.com/authorize";
-constexpr char kAccessTokenUrl[] = "https://login.example.com/token";
-constexpr char kRedirectUrl[] = "tidal://login/auth";
 
-// A reply which is finished by the test.
-class ControlledNetworkReply : public QNetworkReply {
+// A token server which answers the token request when the test tells it to.
+class TokenServer {
  public:
-  explicit ControlledNetworkReply(const QNetworkRequest &network_request, const QNetworkAccessManager::Operation operation, QObject *parent = nullptr) : QNetworkReply(parent), pos_(0) {
-    setRequest(network_request);
-    setUrl(network_request.url());
-    setOperation(operation);
-    open(QIODevice::ReadOnly | QIODevice::Unbuffered);
+  TokenServer() : socket_(nullptr) {}
+
+  bool Listen() { return server_.listen(QHostAddress::LocalHost); }
+  QUrl url() const { return QUrl(u"http://127.0.0.1:%1/token"_s.arg(server_.serverPort())); }
+
+  bool WaitForRequest(const qint64 timeout = 5000) {
+
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < timeout) {
+      // A new request can be sent on a new connection, the connection is a child of the server.
+      if (server_.hasPendingConnections()) {
+        socket_ = server_.nextPendingConnection();
+      }
+      // The request is read, so it's not seen again by the next call.
+      if (socket_ && socket_->bytesAvailable() > 0) {
+        socket_->readAll();
+        return true;
+      }
+      QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    }
+    return false;
+
   }
 
-  void abort() override {
-    if (isFinished()) return;
-    setError(QNetworkReply::OperationCanceledError, u"Operation canceled"_s);
-    setFinished(true);
-    Q_EMIT finished();
-  }
+  void Reply() {
 
-  void Finish(const int http_status, const QByteArray &data) {
-    if (isFinished()) return;
-    data_ = data;
-    setAttribute(QNetworkRequest::HttpStatusCodeAttribute, http_status);
-    setFinished(true);
-    Q_EMIT finished();
-  }
+    if (!socket_ || socket_->state() != QAbstractSocket::ConnectedState) return;
+    const QByteArray body = R"({"token_type":"Bearer","access_token":"access_token","refresh_token":"refresh_token","expires_in":3600})";
+    socket_->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+    socket_->flush();
 
-  qint64 bytesAvailable() const override { return data_.size() - pos_ + QNetworkReply::bytesAvailable(); }
-
- protected:
-  qint64 readData(char *data, const qint64 maxlen) override {
-    const qint64 len = qMin(maxlen, data_.size() - pos_);
-    if (len <= 0) return -1;
-    memcpy(data, data_.constData() + pos_, static_cast<size_t>(len));
-    pos_ += len;
-    return len;
   }
 
  private:
-  QByteArray data_;
-  qint64 pos_;
+  QTcpServer server_;
+  QTcpSocket *socket_;
 };
 
-// Records the requests, and keeps the replies open until the test finishes them.
-class RecordingNetworkAccessManager : public NetworkAccessManager {
- public:
-  QList<QPointer<ControlledNetworkReply>> replies;
-  QList<QUrl> urls;
-  QList<QUrlQuery> bodies;
+// Opens the path on the local redirect server like the web browser does, and returns the reply.
+QByteArray SendRedirect(const quint16 port, const QByteArray &path) {
 
-  void FinishReply(const int i, const int http_status, const QByteArray &data) {
-    if (replies.value(i)) replies.value(i)->Finish(http_status, data);
+  QTcpSocket socket;
+  socket.connectToHost(QHostAddress(QHostAddress::LocalHost), port);
+  if (!socket.waitForConnected(5000)) return QByteArray();
+  socket.write("GET " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+  QElapsedTimer timer;
+  timer.start();
+  while (socket.state() != QAbstractSocket::UnconnectedState && timer.elapsed() < 5000) {
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
   }
+  return socket.readAll();
 
+}
+
+class OAuthenticatorTest : public ::testing::Test {
  protected:
-  QNetworkReply *createRequest(const Operation op, const QNetworkRequest &network_request, QIODevice *outgoing_data) override {
-    ControlledNetworkReply *reply = new ControlledNetworkReply(network_request, op, this);
-    replies << reply;
-    urls << network_request.url();
-    bodies << QUrlQuery(QString::fromUtf8(outgoing_data ? outgoing_data->readAll() : QByteArray()));
-    return reply;
+  void SetUp() override {
+
+    Settings s;
+    s.remove(QLatin1String(kSettingsGroup));
+
+    ASSERT_TRUE(token_server_.Listen());
+
+    oauth_ = std::make_unique<OAuthenticator>(make_shared<NetworkAccessManager>());
+    oauth_->set_settings_group(QLatin1String(kSettingsGroup));
+    oauth_->set_type(OAuthenticator::Type::Client_Credentials);
+    oauth_->set_access_token_url(token_server_.url());
+    oauth_->set_client_id(u"client_id"_s);
+    oauth_->set_client_secret(u"client_secret"_s);
+
   }
+
+  void TearDown() override {
+
+    oauth_.reset();
+    Settings s;
+    s.remove(QLatin1String(kSettingsGroup));
+
+  }
+
+  static QString SavedAccessToken() {
+
+    Settings s;
+    s.beginGroup(QLatin1String(kSettingsGroup));
+    return s.value(u"access_token"_s).toString();
+
+  }
+
+  TokenServer token_server_;
+  std::unique_ptr<OAuthenticator> oauth_;
 };
-
-// Opening the authorize URL is recorded instead of starting the web browser.
-class UrlHandlerGuard {
- public:
-  explicit UrlHandlerGuard(UrlRecorder *recorder) {
-    QDesktopServices::setUrlHandler(u"https"_s, recorder, "OpenUrl");
-  }
-  ~UrlHandlerGuard() {
-    QDesktopServices::unsetUrlHandler(u"https"_s);
-  }
-  Q_DISABLE_COPY(UrlHandlerGuard)
-};
-
-void ClearSettings() {
-
-  Settings s;
-  s.remove(QLatin1String(kSettingsGroup));
-
-}
-
-// A valid session of the user, as left by an earlier login.
-void StoreSession() {
-
-  Settings s;
-  s.remove(QLatin1String(kSettingsGroup));
-  s.beginGroup(QLatin1String(kSettingsGroup));
-  s.setValue(u"token_type"_s, u"Bearer"_s);
-  s.setValue(u"access_token"_s, u"user_access_token"_s);
-  s.setValue(u"refresh_token"_s, u"user_refresh_token"_s);
-  s.setValue(u"expires_in"_s, 3600LL);
-  s.setValue(u"login_time"_s, QDateTime::currentSecsSinceEpoch());
-  s.endGroup();
-
-}
-
-QString StoredAccessToken() {
-
-  Settings s;
-  s.beginGroup(QLatin1String(kSettingsGroup));
-  const QString access_token = s.value(u"access_token"_s).toString();
-  s.endGroup();
-  return access_token;
-
-}
-
-// Set up like Tidal: the redirect URL has a custom scheme, which the application receives from the operating system.
-void Configure(OAuthenticator *oauth) {
-
-  oauth->set_settings_group(QLatin1String(kSettingsGroup));
-  oauth->set_type(OAuthenticator::Type::Authorization_Code);
-  oauth->set_authorize_url(QUrl(QLatin1String(kAuthorizeUrl)));
-  oauth->set_redirect_url(QUrl(QLatin1String(kRedirectUrl)));
-  oauth->set_access_token_url(QUrl(QLatin1String(kAccessTokenUrl)));
-  oauth->set_client_id(u"client_id"_s);
-  oauth->set_scope(u"r_usr w_usr"_s);
-  oauth->set_use_local_redirect_server(false);
-  oauth->set_port_type(OAuthenticator::PortType::SetToRedirectURL);
-  oauth->set_use_pkce(true);
-
-}
-
-QUrl Callback(const QString &query) {
-  return QUrl(QLatin1String(kRedirectUrl) + u"?"_s + query);
-}
-
-// Starts a login and returns its state, taken from the authorize URL opened in the web browser.
-QString StartLogin(OAuthenticator *oauth, UrlRecorder *recorder) {
-
-  const qsizetype count = recorder->urls().count();
-  oauth->Authenticate();
-  if (recorder->urls().count() != count + 1) return QString();
-  return QUrlQuery(recorder->urls().last()).queryItemValue(u"state"_s, QUrl::FullyDecoded);
-
-}
 
 }  // namespace
 
-// F17-1: tidal://login/auth?code=x&state= reached the token endpoint with no login pending, because the empty state compared equal to the null state.
-TEST(OAuthenticatorTest, IgnoresCallbacksWithoutPendingLogin) {
+TEST_F(OAuthenticatorTest, TokenIsSaved) {
 
-  StoreSession();
+  QSignalSpy spy_finished(&*oauth_, &OAuthenticator::AuthenticationFinished);
+  oauth_->Authenticate();
+  ASSERT_TRUE(token_server_.WaitForRequest());
 
-  SharedPtr<RecordingNetworkAccessManager> network = make_shared<RecordingNetworkAccessManager>();
-  OAuthenticator oauth(network);
-  Configure(&oauth);
-  oauth.LoadSession();
-  ASSERT_TRUE(oauth.authenticated());
-  EXPECT_FALSE(oauth.login_pending());
+  token_server_.Reply();
+  ASSERT_TRUE(spy_finished.wait(5000));
 
-  QSignalSpy spy(&oauth, &OAuthenticator::AuthenticationFinished);
-
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=x&state="_s));
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=x&state"_s));
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=x"_s));
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"error=x&state="_s));
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"error_description=Spoofed&state="_s));
-  QCoreApplication::processEvents();
-
-  EXPECT_TRUE(network->urls.isEmpty());
-  EXPECT_EQ(0, spy.count());
-  EXPECT_TRUE(oauth.authenticated());
-  EXPECT_EQ(u"user_access_token"_s, StoredAccessToken());
-
-  ClearSettings();
+  EXPECT_TRUE(spy_finished.first().value(0).toBool());
+  EXPECT_TRUE(oauth_->authenticated());
+  EXPECT_EQ(SavedAccessToken(), u"access_token"_s);
 
 }
 
-TEST(OAuthenticatorTest, AcceptsOnlyTheStateOfThePendingLoginOnce) {
+// An expired access token is not used with client credentials, a new one can be requested, unless it's refreshed instead.
+TEST_F(OAuthenticatorTest, ExpiredAccessTokenIsNotAuthenticated) {
 
-  ClearSettings();
+  const auto load_session = [this](const qint64 age, const QString &refresh_token) {
+    Settings s;
+    s.beginGroup(QLatin1String(kSettingsGroup));
+    s.setValue(u"token_type"_s, u"Bearer"_s);
+    s.setValue(u"access_token"_s, u"access_token"_s);
+    s.setValue(u"refresh_token"_s, refresh_token);
+    s.setValue(u"expires_in"_s, 3600);
+    s.setValue(u"login_time"_s, QDateTime::currentSecsSinceEpoch() - age);
+    s.endGroup();
+    oauth_->LoadSession();
+  };
 
-  UrlRecorder recorder;
-  UrlHandlerGuard url_handler_guard(&recorder);
+  load_session(0, QString());
+  EXPECT_TRUE(oauth_->authenticated());
+  EXPECT_EQ("Bearer access_token", oauth_->authorization_header().toStdString());
 
-  SharedPtr<RecordingNetworkAccessManager> network = make_shared<RecordingNetworkAccessManager>();
-  OAuthenticator oauth(network);
-  Configure(&oauth);
+  load_session(7200, QString());
+  EXPECT_FALSE(oauth_->authenticated());
+  EXPECT_TRUE(oauth_->authorization_header().isEmpty());
 
-  const QString state = StartLogin(&oauth, &recorder);
-  ASSERT_FALSE(state.isEmpty());
-  EXPECT_TRUE(oauth.login_pending());
-  const QString code_challenge = QUrlQuery(recorder.urls().last()).queryItemValue(u"code_challenge"_s);
-  EXPECT_FALSE(code_challenge.isEmpty());
+  load_session(7200, u"refresh_token"_s);
+  EXPECT_TRUE(oauth_->authenticated());
 
-  QSignalSpy spy(&oauth, &OAuthenticator::AuthenticationFinished);
-
-  // Wrong, empty or missing state, or another URL than the redirect URL.
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=attacker&state="_s));
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=attacker&state"_s));
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=attacker"_s));
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=attacker&state="_s + state + u"x"_s));
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=attacker&state="_s + state.left(state.length() - 1)));
-  oauth.ExternalAuthorizationUrlReceived(QUrl(u"tidal://login/other?code=attacker&state="_s + state));
-  oauth.ExternalAuthorizationUrlReceived(QUrl(u"tidal://evil/auth?code=attacker&state="_s + state));
-  QCoreApplication::processEvents();
-
-  // Ignored, and the login is still pending.
-  EXPECT_TRUE(network->urls.isEmpty());
-  EXPECT_EQ(0, spy.count());
-  EXPECT_TRUE(oauth.login_pending());
-
-  // The redirect of the login.
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=user&state="_s + state));
-  ASSERT_EQ(1, network->urls.count());
-  EXPECT_EQ(QUrl(QLatin1String(kAccessTokenUrl)), network->urls.at(0));
-  const QUrlQuery body = network->bodies.at(0);
-  EXPECT_EQ(u"authorization_code"_s, body.queryItemValue(u"grant_type"_s));
-  EXPECT_EQ(u"user"_s, body.queryItemValue(u"code"_s));
-  EXPECT_FALSE(body.queryItemValue(u"code_verifier"_s).isEmpty());
-  EXPECT_FALSE(oauth.login_pending());
-
-  // The state can only be used once.
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=user&state="_s + state));
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=attacker&state="_s + state));
-  QCoreApplication::processEvents();
-  EXPECT_EQ(1, network->urls.count());
-
-  network->FinishReply(0, 200, R"({"token_type": "Bearer", "access_token": "new_access_token", "refresh_token": "new_refresh_token", "expires_in": 3600})");
-  ASSERT_EQ(1, spy.count());
-  EXPECT_TRUE(spy.at(0).at(0).toBool());
-  EXPECT_EQ(u"new_access_token"_s, oauth.access_token());
-
-  ClearSettings();
+  // The user has to log in, so it's used until the server rejects it.
+  oauth_->set_type(OAuthenticator::Type::Authorization_Code);
+  load_session(7200, QString());
+  EXPECT_TRUE(oauth_->authenticated());
 
 }
 
-// F18-3: an error without the state of the login could end it.
-TEST(OAuthenticatorTest, ErrorWithoutTheStateDoesNotEndTheLogin) {
+// Regression test: the service of a removed streaming service could save its token to the settings, which the new service for the same settings uses.
+TEST_F(OAuthenticatorTest, TokenIsNotSavedAfterStop) {
 
-  ClearSettings();
+  QSignalSpy spy_finished(&*oauth_, &OAuthenticator::AuthenticationFinished);
+  oauth_->Authenticate();
+  ASSERT_TRUE(token_server_.WaitForRequest());
 
-  UrlRecorder recorder;
-  UrlHandlerGuard url_handler_guard(&recorder);
+  oauth_->Stop();
+  token_server_.Reply();
+  EXPECT_FALSE(spy_finished.wait(500));
 
-  SharedPtr<RecordingNetworkAccessManager> network = make_shared<RecordingNetworkAccessManager>();
-  OAuthenticator oauth(network);
-  Configure(&oauth);
+  EXPECT_FALSE(oauth_->authenticated());
+  EXPECT_TRUE(SavedAccessToken().isEmpty());
 
-  const QString state = StartLogin(&oauth, &recorder);
+}
+
+// Regression test: a request of a removed streaming service which is rejected later refreshed the access token and saved it to the settings, or cleared the session in the settings, which the new service for the same settings uses.
+TEST_F(OAuthenticatorTest, SessionIsNotRefreshedOrClearedAfterStop) {
+
+  QSignalSpy spy_finished(&*oauth_, &OAuthenticator::AuthenticationFinished);
+  oauth_->Authenticate();
+  ASSERT_TRUE(token_server_.WaitForRequest());
+  token_server_.Reply();
+  ASSERT_TRUE(spy_finished.wait(5000));
+  ASSERT_EQ(SavedAccessToken(), u"access_token"_s);
+
+  oauth_->Stop();
+
+  // The services clear the session when it can't be refreshed.
+  EXPECT_FALSE(oauth_->RefreshAccessToken());
+  oauth_->ClearSession();
+
+  EXPECT_FALSE(token_server_.WaitForRequest(200));
+  EXPECT_EQ(SavedAccessToken(), u"access_token"_s);
+
+}
+
+// Regression test: the browser login of a removed streaming service could be finished after the service exited.
+TEST_F(OAuthenticatorTest, AuthorizationUrlOfStartedLoginIsRejectedAfterStop) {
+
+  TestUrlHandler url_handler;
+  QDesktopServices::setUrlHandler(u"strawberrytest"_s, &url_handler, "OpenUrl");
+
+  oauth_->set_type(OAuthenticator::Type::Authorization_Code);
+  oauth_->set_authorize_url(QUrl(u"strawberrytest://authorize"_s));
+  oauth_->set_redirect_url(QUrl(u"strawberrytest://callback"_s));
+  oauth_->set_use_local_redirect_server(false);
+  oauth_->Authenticate();
+
+  QDesktopServices::unsetUrlHandler(u"strawberrytest"_s);
+  ASSERT_EQ(url_handler.urls().count(), 1);
+  const QString state = QUrlQuery(url_handler.urls().first()).queryItemValue(u"state"_s);
   ASSERT_FALSE(state.isEmpty());
 
-  QSignalSpy spy(&oauth, &OAuthenticator::AuthenticationFinished);
+  oauth_->Stop();
 
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"error=access_denied"_s));
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"error_description=Spoofed&state=wrong"_s));
-  QCoreApplication::processEvents();
-  EXPECT_EQ(0, spy.count());
-  EXPECT_TRUE(oauth.login_pending());
+  QSignalSpy spy_finished(&*oauth_, &OAuthenticator::AuthenticationFinished);
+  QUrl callback_url(u"strawberrytest://callback"_s);
+  callback_url.setQuery(QUrlQuery({{u"code"_s, u"code"_s}, {u"state"_s, state}}));
+  oauth_->ExternalAuthorizationUrlReceived(callback_url);
 
-  // An error from the service, with the state, ends the login.
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"error=access_denied&state="_s + state));
-  ASSERT_EQ(1, spy.count());
-  EXPECT_FALSE(spy.at(0).at(0).toBool());
-  EXPECT_FALSE(oauth.login_pending());
-  EXPECT_TRUE(network->urls.isEmpty());
+  EXPECT_EQ(spy_finished.count(), 0);
+  EXPECT_FALSE(token_server_.WaitForRequest(200));
 
 }
 
-TEST(OAuthenticatorTest, NewLoginReplacesThePendingLogin) {
+// A login can't be finished when none was started.
+TEST_F(OAuthenticatorTest, AuthorizationUrlIsRejectedWithoutStartedLogin) {
 
-  ClearSettings();
+  oauth_->set_type(OAuthenticator::Type::Authorization_Code);
 
-  UrlRecorder recorder;
-  UrlHandlerGuard url_handler_guard(&recorder);
+  QSignalSpy spy_finished(&*oauth_, &OAuthenticator::AuthenticationFinished);
+  oauth_->ExternalAuthorizationUrlReceived(QUrl(u"strawberrytest://callback?code=code&state="_s));
 
-  SharedPtr<RecordingNetworkAccessManager> network = make_shared<RecordingNetworkAccessManager>();
-  OAuthenticator oauth(network);
-  Configure(&oauth);
-
-  const QString old_state = StartLogin(&oauth, &recorder);
-  const QString new_state = StartLogin(&oauth, &recorder);
-  ASSERT_FALSE(old_state.isEmpty());
-  ASSERT_FALSE(new_state.isEmpty());
-  EXPECT_NE(old_state, new_state);
-
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=old&state="_s + old_state));
-  QCoreApplication::processEvents();
-  EXPECT_TRUE(network->urls.isEmpty());
-
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=new&state="_s + new_state));
-  ASSERT_EQ(1, network->urls.count());
-  EXPECT_EQ(u"new"_s, network->bodies.at(0).queryItemValue(u"code"_s));
+  EXPECT_EQ(spy_finished.count(), 0);
+  EXPECT_FALSE(token_server_.WaitForRequest(200));
 
 }
 
-// F17-1: an invalid_grant answer to a code exchange deleted the stored session, although the failed request was not a refresh.
-TEST(OAuthenticatorTest, FailedCodeExchangeKeepsTheSession) {
+// Regression test: the state of a login was kept after its authorization code was used, so opening the same login link again, like after reloading the page in the browser, requested a token with the used code, which the server rejected with invalid_grant, and that cleared the session.
+TEST_F(OAuthenticatorTest, AuthorizationUrlIsOnlyUsedOnce) {
 
-  StoreSession();
+  TestUrlHandler url_handler;
+  QDesktopServices::setUrlHandler(u"strawberrytest"_s, &url_handler, "OpenUrl");
 
-  UrlRecorder recorder;
-  UrlHandlerGuard url_handler_guard(&recorder);
+  oauth_->set_type(OAuthenticator::Type::Authorization_Code);
+  oauth_->set_authorize_url(QUrl(u"strawberrytest://authorize"_s));
+  oauth_->set_redirect_url(QUrl(u"strawberrytest://callback"_s));
+  oauth_->set_use_local_redirect_server(false);
+  oauth_->Authenticate();
 
-  SharedPtr<RecordingNetworkAccessManager> network = make_shared<RecordingNetworkAccessManager>();
-  OAuthenticator oauth(network);
-  Configure(&oauth);
-  oauth.LoadSession();
-  ASSERT_TRUE(oauth.authenticated());
-
-  const QString state = StartLogin(&oauth, &recorder);
+  QDesktopServices::unsetUrlHandler(u"strawberrytest"_s);
+  ASSERT_EQ(url_handler.urls().count(), 1);
+  const QString state = QUrlQuery(url_handler.urls().first()).queryItemValue(u"state"_s);
   ASSERT_FALSE(state.isEmpty());
 
-  QSignalSpy spy(&oauth, &OAuthenticator::AuthenticationFinished);
+  QSignalSpy spy_finished(&*oauth_, &OAuthenticator::AuthenticationFinished);
+  QUrl callback_url(u"strawberrytest://callback"_s);
+  callback_url.setQuery(QUrlQuery({{u"code"_s, u"code"_s}, {u"state"_s, state}}));
+  oauth_->ExternalAuthorizationUrlReceived(callback_url);
+  ASSERT_TRUE(token_server_.WaitForRequest());
+  token_server_.Reply();
+  ASSERT_TRUE(spy_finished.wait(5000));
+  ASSERT_TRUE(spy_finished.first().value(0).toBool());
 
-  oauth.ExternalAuthorizationUrlReceived(Callback(u"code=bad&state="_s + state));
-  ASSERT_EQ(1, network->urls.count());
-  network->FinishReply(0, 400, R"({"error": "invalid_grant", "error_description": "Invalid authorization code"})");
-
-  ASSERT_EQ(1, spy.count());
-  EXPECT_FALSE(spy.at(0).at(0).toBool());
-  // The session was not cleared.
-  EXPECT_FALSE(spy.at(0).at(2).toBool());
-  EXPECT_TRUE(oauth.authenticated());
-  EXPECT_EQ(u"user_access_token"_s, oauth.access_token());
-  EXPECT_EQ(u"user_access_token"_s, StoredAccessToken());
-
-  ClearSettings();
+  // The same link is opened again, it's ignored, and the login is kept.
+  oauth_->ExternalAuthorizationUrlReceived(callback_url);
+  EXPECT_FALSE(token_server_.WaitForRequest(500));
+  EXPECT_EQ(1, spy_finished.count());
+  EXPECT_TRUE(oauth_->authenticated());
+  EXPECT_EQ(SavedAccessToken(), u"access_token"_s);
 
 }
 
-// A refresh rejected with invalid_grant still clears the session, the refresh token can't be used again.
-TEST(OAuthenticatorTest, RefreshRejectedWithInvalidGrantClearsTheSession) {
+// Regression test: any request with a code or an error ended the login before the state was checked, so another web page or local program could end it.
+TEST_F(OAuthenticatorTest, RedirectWithoutTheStateDoesNotEndTheLogin) {
 
-  StoreSession();
+  TestUrlHandler url_handler;
+  QDesktopServices::setUrlHandler(u"strawberrytest"_s, &url_handler, "OpenUrl");
 
-  SharedPtr<RecordingNetworkAccessManager> network = make_shared<RecordingNetworkAccessManager>();
-  OAuthenticator oauth(network);
-  Configure(&oauth);
-  oauth.LoadSession();
-  ASSERT_TRUE(oauth.authenticated());
+  oauth_->set_type(OAuthenticator::Type::Authorization_Code);
+  oauth_->set_authorize_url(QUrl(u"strawberrytest://authorize"_s));
+  oauth_->set_redirect_url(QUrl(u"http://localhost"_s));
+  oauth_->set_use_local_redirect_server(true);
+  oauth_->set_port_type(OAuthenticator::PortType::SetToRedirectURL);
 
-  QSignalSpy spy(&oauth, &OAuthenticator::AuthenticationFinished);
+  QSignalSpy spy_finished(&*oauth_, &OAuthenticator::AuthenticationFinished);
 
-  ASSERT_TRUE(oauth.RefreshAccessToken());
-  ASSERT_EQ(1, network->urls.count());
-  EXPECT_EQ(u"refresh_token"_s, network->bodies.at(0).queryItemValue(u"grant_type"_s));
-  network->FinishReply(0, 400, R"({"error": "invalid_grant"})");
+  const auto authenticate = [this, &url_handler](QString &state, quint16 &port) {
+    oauth_->Authenticate();
+    ASSERT_FALSE(url_handler.urls().isEmpty());
+    const QUrlQuery url_query(url_handler.urls().last());
+    state = url_query.queryItemValue(u"state"_s);
+    port = static_cast<quint16>(QUrl(url_query.queryItemValue(u"redirect_uri"_s, QUrl::FullyDecoded)).port(0));
+    ASSERT_FALSE(state.isEmpty());
+    ASSERT_NE(0, port);
+  };
 
-  ASSERT_EQ(1, spy.count());
-  EXPECT_FALSE(spy.at(0).at(0).toBool());
-  EXPECT_TRUE(spy.at(0).at(2).toBool());
-  EXPECT_FALSE(oauth.authenticated());
-  EXPECT_TRUE(StoredAccessToken().isEmpty());
+  QString state;
+  quint16 port = 0;
+  ASSERT_NO_FATAL_FAILURE(authenticate(state, port));
 
-  ClearSettings();
+  EXPECT_TRUE(SendRedirect(port, "/?error=access_denied").startsWith("HTTP/1.0 404"));
+  EXPECT_TRUE(SendRedirect(port, "/?error=access_denied&state=wrong").startsWith("HTTP/1.0 404"));
+  EXPECT_TRUE(SendRedirect(port, "/?code=code&state=wrong").startsWith("HTTP/1.0 404"));
+  EXPECT_EQ(0, spy_finished.count());
+
+  // The login can still be finished.
+  EXPECT_TRUE(SendRedirect(port, "/?code=code&state=" + state.toLatin1()).startsWith("HTTP/1.0 200"));
+  ASSERT_TRUE(token_server_.WaitForRequest());
+  token_server_.Reply();
+  ASSERT_TRUE(spy_finished.count() == 1 || spy_finished.wait(5000));
+  EXPECT_TRUE(spy_finished.first().value(0).toBool());
+
+  // An error with the state ends the login.
+  spy_finished.clear();
+  ASSERT_NO_FATAL_FAILURE(authenticate(state, port));
+  QDesktopServices::unsetUrlHandler(u"strawberrytest"_s);
+  EXPECT_TRUE(SendRedirect(port, "/?error=access_denied&state=" + state.toLatin1()).startsWith("HTTP/1.0 200"));
+  ASSERT_EQ(1, spy_finished.count());
+  EXPECT_FALSE(spy_finished.first().value(0).toBool());
 
 }

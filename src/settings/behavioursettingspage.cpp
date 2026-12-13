@@ -2,7 +2,7 @@
  * Strawberry Music Player
  * This file was part of Clementine.
  * Copyright 2010, David Sansome <me@davidsansome.com>
- * Copyright 2019-2021, Jonas Kvinge <jonas@jkvinge.net>
+ * Copyright 2019-2026, Jonas Kvinge <jonas@jkvinge.net>
  *
  * Strawberry is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -31,7 +31,6 @@
 #include <QDir>
 #include <QLocale>
 #include <QSettings>
-#include <QSystemTrayIcon>
 #include <QCheckBox>
 #include <QPushButton>
 #include <QRadioButton>
@@ -44,6 +43,7 @@
 #include "core/settings.h"
 #include "settings/settingspage.h"
 #include "settings/settingsdialog.h"
+#include "credentialsmanager/credentialsmanager.h"
 #include "behavioursettingspage.h"
 #include "core/settingstransfer.h"
 #include "ui_behavioursettingspage.h"
@@ -63,7 +63,10 @@ bool LocaleAwareCompare(const QString &a, const QString &b) {
 
 BehaviourSettingsPage::BehaviourSettingsPage(SettingsDialog *dialog, QWidget *parent)
     : SettingsPage(dialog, parent),
-      ui_(new Ui_BehaviourSettingsPage) {
+      ui_(new Ui_BehaviourSettingsPage),
+      credentials_backend_(CredentialsManager::BackendType::Auto),
+      credentials_auto_backend_(CredentialsManager::BackendType::Auto),
+      credentials_backend_index_(0) {
 
   ui_->setupUi(this);
   setWindowIcon(IconLoader::Load(u"akousma"_s, true, 0, 32));
@@ -78,6 +81,13 @@ BehaviourSettingsPage::BehaviourSettingsPage(SettingsDialog *dialog, QWidget *pa
   QObject::connect(ui_->button_reset_settings, &QPushButton::clicked, this, [this]() {
     if (SettingsTransfer::ResetWithDialog(this)) this->dialog()->RequestRestart();
   });
+
+  ui_->combobox_credentials_backend->addItem(CredentialsManager::BackendDisplayName(CredentialsManager::BackendType::Auto), static_cast<int>(CredentialsManager::BackendType::Auto));
+  const QList<CredentialsManager::BackendType> credentials_backends = CredentialsManager::SupportedBackends();
+  for (const CredentialsManager::BackendType credentials_backend : credentials_backends) {
+    ui_->combobox_credentials_backend->addItem(CredentialsManager::BackendDisplayName(credentials_backend), static_cast<int>(credentials_backend));
+  }
+  QObject::connect(ui_->combobox_credentials_backend, &QComboBox::currentIndexChanged, this, &BehaviourSettingsPage::CredentialsBackendChanged);
 
 #ifdef Q_OS_MACOS
   ui_->checkbox_showtrayicon->hide();
@@ -167,14 +177,12 @@ void BehaviourSettingsPage::Load() {
   ui_->checkbox_keeprunning->setEnabled(true);
   ui_->checkbox_keeprunning->setChecked(s.value(kKeepRunning, kDefaultKeepRunning).toBool());
 #else
-  const bool systemtray_available = QSystemTrayIcon::isSystemTrayAvailable();
-  ui_->checkbox_showtrayicon->setEnabled(systemtray_available);
-  ui_->checkbox_showtrayicon->setChecked(systemtray_available && s.value(kShowTrayIcon, kDefaultShowTrayIcon).toBool());
-  ui_->checkbox_keeprunning->setEnabled(systemtray_available && ui_->checkbox_showtrayicon->isChecked());
+  ui_->checkbox_showtrayicon->setChecked(s.value(kShowTrayIcon, kDefaultShowTrayIcon).toBool());
+  ui_->checkbox_keeprunning->setEnabled(ui_->checkbox_showtrayicon->isChecked());
   ui_->checkbox_keeprunning->setChecked(s.value(kKeepRunning, kDefaultKeepRunning).toBool());
-  ui_->checkbox_trayicon_progress->setEnabled(systemtray_available && ui_->checkbox_showtrayicon->isChecked());
-  ui_->checkbox_trayicon_progress->setChecked(systemtray_available && ui_->checkbox_showtrayicon->isChecked() && s.value(kTrayIconProgress, kDefaultTrayIconProgress).toBool());
-  ui_->radiobutton_hide->setEnabled(systemtray_available && ui_->checkbox_showtrayicon->isChecked());
+  ui_->checkbox_trayicon_progress->setEnabled(ui_->checkbox_showtrayicon->isChecked());
+  ui_->checkbox_trayicon_progress->setChecked(s.value(kTrayIconProgress, kDefaultTrayIconProgress).toBool());
+  ui_->radiobutton_hide->setEnabled(ui_->checkbox_showtrayicon->isChecked());
 #endif
 
 #if defined(HAVE_DBUS) && !defined(Q_OS_MACOS)
@@ -200,7 +208,7 @@ void BehaviourSettingsPage::Load() {
       ui_->radiobutton_show_minimized->setChecked(true);
       break;
     case StartupBehaviour::Hide:
-      if (systemtray_available && ui_->checkbox_showtrayicon->isChecked()) {
+      if (ui_->checkbox_showtrayicon->isChecked()) {
         ui_->radiobutton_hide->setChecked(true);
         break;
       }
@@ -237,6 +245,25 @@ void BehaviourSettingsPage::Load() {
   ui_->checkbox_playlist_locking->setChecked(s.value(kPlaylistLocking, kDefaultPlaylistLocking).toBool());
 
   s.endGroup();
+
+  s.beginGroup(CredentialsManager::kSettingsGroup);
+  credentials_backend_ = CredentialsManager::BackendFromString(s.value(CredentialsManager::kBackend, CredentialsManager::BackendToString(CredentialsManager::BackendType::Auto)).toString());
+  credentials_auto_backend_ = CredentialsManager::BackendFromString(s.value(CredentialsManager::kAutoBackend, CredentialsManager::BackendToString(CredentialsManager::BackendType::Auto)).toString());
+  s.endGroup();
+  // A selected backend which is not supported in this build is shown as its own item, so selecting Auto is a change, the item of a previous load is removed.
+  const QList<CredentialsManager::BackendType> supported_credentials_backends = CredentialsManager::SupportedBackends();
+  for (int i = ui_->combobox_credentials_backend->count() - 1; i >= 0; --i) {
+    const CredentialsManager::BackendType credentials_backend = static_cast<CredentialsManager::BackendType>(ui_->combobox_credentials_backend->itemData(i).toInt());
+    if (credentials_backend != CredentialsManager::BackendType::Auto && !supported_credentials_backends.contains(credentials_backend)) {
+      ui_->combobox_credentials_backend->removeItem(i);
+    }
+  }
+  if (ui_->combobox_credentials_backend->findData(static_cast<int>(credentials_backend_)) == -1) {
+    ui_->combobox_credentials_backend->addItem(tr("%1 (not supported)").arg(CredentialsManager::BackendDisplayName(credentials_backend_)), static_cast<int>(credentials_backend_));
+  }
+  credentials_backend_index_ = ui_->combobox_credentials_backend->findData(static_cast<int>(credentials_backend_));
+  ui_->combobox_credentials_backend->setCurrentIndex(credentials_backend_index_);
+  CredentialsBackendChanged();
 
   Init(ui_->layout_behavioursettingspage->parentWidget());
 
@@ -293,6 +320,55 @@ void BehaviourSettingsPage::Save() {
   s.setValue(kPlaylistLocking, ui_->checkbox_playlist_locking->isChecked());
 
   s.endGroup();
+
+  if (ui_->combobox_credentials_backend->currentIndex() != credentials_backend_index_) {
+    CredentialsManager::SaveBackend(static_cast<CredentialsManager::BackendType>(ui_->combobox_credentials_backend->currentData().toInt()));
+    // The dialog can stay open after applying the settings.
+    s.beginGroup(CredentialsManager::kSettingsGroup);
+    credentials_backend_ = CredentialsManager::BackendFromString(s.value(CredentialsManager::kBackend).toString());
+    credentials_auto_backend_ = CredentialsManager::BackendFromString(s.value(CredentialsManager::kAutoBackend).toString());
+    s.endGroup();
+    credentials_backend_index_ = ui_->combobox_credentials_backend->currentIndex();
+    CredentialsBackendChanged();
+  }
+
+}
+
+void BehaviourSettingsPage::CredentialsBackendChanged() {
+
+  const CredentialsManager::BackendType credentials_backend = static_cast<CredentialsManager::BackendType>(ui_->combobox_credentials_backend->currentData().toInt());
+
+  // The backend which stores the passwords with the saved settings and with the selected backend, Auto when it's not known.
+  // When Auto is selected, the remembered backend is used, see CredentialsManager::SaveBackend().
+  const CredentialsManager::BackendType stored_backend = credentials_backend_ != CredentialsManager::BackendType::Auto ? credentials_backend_ : credentials_auto_backend_;
+  const CredentialsManager::BackendType new_stored_backend = credentials_backend == CredentialsManager::BackendType::Auto ? credentials_auto_backend_ : credentials_backend;
+  const bool backend_changed = ui_->combobox_credentials_backend->currentIndex() != credentials_backend_index_;
+
+  QStringList info;
+  if (credentials_backend == CredentialsManager::BackendType::Auto) {
+    if (new_stored_backend != CredentialsManager::BackendType::Auto) {
+      info << tr("%1 is used first, since it stores the passwords.").arg(CredentialsManager::BackendDisplayName(new_stored_backend));
+    }
+    else {
+      info << tr("A backend is detected automatically, the settings file is only used when no system keyring is available.");
+    }
+  }
+  else if (credentials_backend == CredentialsManager::BackendType::Settings) {
+    info << tr("Passwords are stored obfuscated, but not encrypted in the settings file.");
+  }
+  else if (!CredentialsManager::SupportedBackends().contains(credentials_backend)) {
+    info << tr("%1 is not supported, a backend is detected automatically instead.").arg(CredentialsManager::BackendDisplayName(credentials_backend));
+  }
+
+  // Passwords in the settings file are moved to the secure backend in Auto mode, but only when the secure backend has no password for the service, so not when a remembered backend can still have older passwords.
+  if (backend_changed && stored_backend == CredentialsManager::BackendType::Settings && credentials_backend == CredentialsManager::BackendType::Auto && new_stored_backend == CredentialsManager::BackendType::Auto) {
+    info << tr("Passwords are moved from the settings file to the detected backend when it has no password for the service, otherwise they need to be entered again.");
+  }
+  else if (backend_changed && new_stored_backend != stored_backend) {
+    info << tr("Passwords are not moved to the other backend, they need to be entered again.");
+  }
+
+  ui_->label_credentials_backend_info->setText(info.join(u' '));
 
 }
 

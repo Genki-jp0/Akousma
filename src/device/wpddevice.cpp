@@ -71,15 +71,15 @@ WpdDevice::WpdDevice(const QUrl &url,
                      DeviceManager *device_manager,
                      const SharedPtr<TaskManager> task_manager,
                      const SharedPtr<Database> database,
-                     const SharedPtr<TagReaderClient> tagreader_client,
+                     const SharedPtr<TaggerClient> tagger_client,
                      const SharedPtr<AlbumCoverLoader> albumcover_loader,
                      const int database_id,
                      const bool first_time,
                      QObject *parent)
-    : ConnectedDevice(url, lister, unique_id, device_manager, task_manager, database, tagreader_client, albumcover_loader, database_id, first_time, parent),
+    : ConnectedDevice(url, lister, unique_id, device_manager, task_manager, database, tagger_client, albumcover_loader, database_id, first_time, parent),
       mta_usage_(new WpdMtaUsage),
       task_manager_(task_manager),
-      tagreader_client_(tagreader_client),
+      tagger_client_(tagger_client),
       loader_(nullptr),
       loader_thread_(nullptr),
       closing_(false),
@@ -123,7 +123,7 @@ bool WpdDevice::Init() {
   InitBackendDirectory(u"/"_s, first_time_, false);
   collection_model_->Init();
 
-  loader_ = new WpdLoader(url_, task_manager_, tagreader_client_, collection_backend_);
+  loader_ = new WpdLoader(url_, task_manager_, tagger_client_, collection_backend_);
   loader_thread_ = new QThread();
   loader_thread_->setObjectName(u"WpdLoader"_s);
   loader_->moveToThread(loader_thread_);
@@ -257,7 +257,9 @@ void WpdDevice::LoaderError(const QString &message) {
   Q_EMIT Error(message);
 }
 
-bool WpdDevice::StartCopy(QList<Song::FileType> *supported_types) {
+bool WpdDevice::StartCopy(QList<Song::FileType> &supported_types) { return StartTransfer(&supported_types); }
+
+bool WpdDevice::StartTransfer(QList<Song::FileType> *supported_types) {
 
   // Ensure only one "organize files" can be active at any one time
   db_busy_.lock();
@@ -403,7 +405,7 @@ bool WpdDevice::FinishCopy(const bool success, QString &error_text) {
 
 }
 
-void WpdDevice::StartDelete() { StartCopy(nullptr); }
+void WpdDevice::StartDelete() { StartTransfer(nullptr); }
 
 bool WpdDevice::DeleteFromStorage(const DeleteJob &job) {
 
@@ -424,7 +426,7 @@ bool WpdDevice::DeleteFromStorage(const DeleteJob &job) {
 
 bool WpdDevice::FinishDelete(const bool success, QString &error_text) { return FinishCopy(success, error_text); }
 
-bool WpdDevice::GetSupportedFiletypes(QList<Song::FileType> *ret) {
+bool WpdDevice::GetSupportedFiletypes(QList<Song::FileType> &ret) {
 
   // Called by the device properties in a thread of their own. This doesn't wait for db_busy_ (unlike MtpDevice, which
   // libmtp makes do so): that is held while the loader reads the device, which can take minutes.
@@ -433,7 +435,7 @@ bool WpdDevice::GetSupportedFiletypes(QList<Song::FileType> *ret) {
   {
     QMutexLocker l(&filetypes_mutex_);
     if (have_supported_filetypes_) {
-      *ret << supported_filetypes_;
+      ret << supported_filetypes_;
       return true;
     }
   }
@@ -455,7 +457,7 @@ bool WpdDevice::GetSupportedFiletypes(QList<Song::FileType> *ret) {
   qLog(Info) << "WPD device" << pnp_device_id << "answered with" << filetypes.count() << "file types in" << timer.elapsed() << "ms";
 
   SetSupportedFiletypes(filetypes);
-  *ret << filetypes;
+  ret << filetypes;
   return true;
 
 }

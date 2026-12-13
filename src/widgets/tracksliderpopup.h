@@ -30,27 +30,29 @@
 #include <QFontMetrics>
 #include <QPoint>
 
-class QMouseEvent;
 class QPaintEvent;
+class QEvent;
 
 class TrackSliderPopup : public QWidget {
   Q_OBJECT
+
+  friend class TrackSliderPopupTest;
 
  public:
   explicit TrackSliderPopup(QWidget *parent);
 
  public Q_SLOTS:
-  void SetText(const QString &text);
+  void SetTexts(const QString &text, const QString &small_text);
   void SetSmallText(const QString &small_text);
   void SetPopupPosition(const QPoint pos);
 
  protected:
   void paintEvent(QPaintEvent *e) override;
+  void changeEvent(QEvent *e) override;
 
  private:
   void UpdatePixmap();
   void UpdatePosition();
-  void SendMouseEventToParent(QMouseEvent *e);
 
  private:
   QString text_;

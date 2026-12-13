@@ -50,10 +50,9 @@
 #include "core/sqlquery.h"
 #include "core/sqlrow.h"
 #include "collection/collectionbackend.h"
-#include "tagreader/tagreaderclient.h"
+#include "tagger/taggerclient.h"
 #include "playlistitem.h"
 #include "playlistitemsavedata.h"
-#include "songplaylistitem.h"
 #include "playlistbackend.h"
 #include "playlistparsers/cueparser.h"
 #include "smartplaylists/playlistgenerator.h"
@@ -107,12 +106,12 @@ std::optional<Song::Source> SourceFromTypeValue(const QVariant &value) {
 }  // namespace
 
 PlaylistBackend::PlaylistBackend(const SharedPtr<Database> database,
-                                 const SharedPtr<TagReaderClient> tagreader_client,
+                                 const SharedPtr<TaggerClient> tagger_client,
                                  const SharedPtr<CollectionBackend> collection_backend,
                                  QObject *parent)
     : QObject(parent),
       database_(database),
-      tagreader_client_(tagreader_client),
+      tagger_client_(tagger_client),
       collection_backend_(collection_backend),
       original_thread_(nullptr) {
 
@@ -378,7 +377,7 @@ PlaylistItemPtr PlaylistBackend::NewFileItemFromSavedMetadata(const SqlRow &row,
   song.set_directory_id(-1);
   song.set_source(source);
 
-  PlaylistItemPtr item = make_shared<SongPlaylistItem>(source, uuid);
+  PlaylistItemPtr item = PlaylistItem::NewFromSource(source, uuid);
   item->SetOriginalMetadata(song);
 
   return item;
@@ -391,7 +390,7 @@ Song PlaylistBackend::ReloadPlaylistItem(PlaylistItemPtr item) const {
   if (!original_song.url().isLocalFile()) return Song();
 
   Song result = original_song;
-  const TagReaderResult tag_result = tagreader_client_->ReadFileBlocking(result.url().toLocalFile(), &result);
+  const TaggerResult tag_result = tagger_client_->ReadFileBlocking(result.url().toLocalFile(), result);
   if (!tag_result.success()) {
     qLog(Error) << "Could not reload file" << result.url() << tag_result.error_string();
     return Song();
@@ -408,7 +407,7 @@ PlaylistItemPtr PlaylistBackend::RestoreCueData(PlaylistItemPtr item, SharedPtr<
   // We need collection to run a CueParser; also, this method applies only to file-type PlaylistItems
   if (item->source() != Song::Source::LocalFile) return item;
 
-  CueParser cue_parser(tagreader_client_, collection_backend_);
+  CueParser cue_parser(tagger_client_, collection_backend_);
 
   const Song song = item->EffectiveMetadata();
   // We're only interested in .cue songs here
@@ -443,8 +442,17 @@ PlaylistItemPtr PlaylistBackend::RestoreCueData(PlaylistItemPtr item, SharedPtr<
 
   for (const Song &from_list : std::as_const(songs)) {
     if (from_list.url().toEncoded() == song.url().toEncoded() && from_list.beginning_nanosec() == song.beginning_nanosec()) {
-      // We found a matching section; replace the input item with a new one containing CUE metadata
-      return make_shared<SongPlaylistItem>(from_list);
+      // We found a matching section, use the CUE metadata for the item.
+      // The item is kept, a new item would get a new ID, so the whole playlist would be saved again every time it's loaded.
+      // The play statistics, the rating and the cover set by the user are saved with the item, and not in the CUE sheet, so they are kept.
+      // The play count and the rating of the song from the CUE sheet are read from the audio file, which all the tracks share, so the saved ones are kept also when they are 0 or not set.
+      const Song saved_song = item->OriginalMetadata();
+      Song cue_song = from_list;
+      cue_song.MergeUserSetData(saved_song, false, false);
+      cue_song.set_playcount(saved_song.playcount());
+      cue_song.set_rating(saved_song.rating());
+      item->SetOriginalMetadata(cue_song);
+      return item;
     }
   }
 

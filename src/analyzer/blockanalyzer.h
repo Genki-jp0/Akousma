@@ -28,6 +28,7 @@
 #include <QObject>
 #include <QList>
 #include <QString>
+#include <QColor>
 #include <QPixmap>
 #include <QPainter>
 #include <QPalette>
@@ -46,12 +47,17 @@ class BlockAnalyzer : public AnalyzerBase {
 
   static const char *kName;
 
+  // The color the fade bars fade to, a darker color with the hue opposite of the window color.
+  static QColor FadeBarColor(const QColor &window_color);
+
+  // The foreground color adjusted so it contrasts with the background color.
+  static QColor EnsureContrast(const QColor &bg, const QColor &fg, int amount = 150);
+
  protected:
   void transform(Scope &s) override;
   void analyze(QPainter &p, const Scope &s, const bool new_frame) override;
   void resizeEvent(QResizeEvent *e) override;
-  void changeEvent(QEvent *e) override;
-  virtual void paletteChange(const QPalette &_palette);
+  void paletteChange() override;
   void framerateChanged() override;
 
   void drawBackground();

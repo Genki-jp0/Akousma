@@ -107,6 +107,7 @@ OAuthenticator::OAuthenticator(const SharedPtr<NetworkAccessManager> network, QO
       login_time_(0LL),
       user_id_(0),
       refresh_in_progress_(false),
+      stopped_(false),
       refresh_retry_interval_(0LL) {
 
   timer_refresh_login_->setSingleShot(true);
@@ -134,6 +135,17 @@ void OAuthenticator::AbortReplies() {
   }
 
   refresh_in_progress_ = false;
+
+}
+
+void OAuthenticator::Stop() {
+
+  stopped_ = true;
+  AbortReplies();
+  timer_refresh_login_->stop();
+  local_redirect_server_.reset();
+  // The authorization URL of a login which was started is rejected.
+  state_.clear();
 
 }
 
@@ -203,9 +215,23 @@ void OAuthenticator::set_use_pkce(const bool use_pkce) {
 
 }
 
+bool OAuthenticator::AccessTokenExpired() const {
+
+  // With client credentials a new access token can be requested without the user, so an expired one isn't used until the server rejects it.
+  // With a refresh token it's refreshed by the timer instead.
+  return type_ == Type::Client_Credentials && refresh_token_.isEmpty() && login_time_ > 0 && expires_in_ > 0 && QDateTime::currentSecsSinceEpoch() - login_time_ >= expires_in_ - RefreshMarginSecs(expires_in_);
+
+}
+
+bool OAuthenticator::authenticated() const {
+
+  return !token_type_.isEmpty() && !access_token_.isEmpty() && !AccessTokenExpired();
+
+}
+
 QByteArray OAuthenticator::authorization_header() const {
 
-  if (token_type_.isEmpty() || access_token_.isEmpty()) {
+  if (!authenticated()) {
     return QByteArray();
   }
 
@@ -259,6 +285,13 @@ void OAuthenticator::ClearSession() {
   // A pending reply would store the tokens again when it finishes, logging the user back in.
   AbortReplies();
 
+  if (timer_refresh_login_->isActive()) {
+    timer_refresh_login_->stop();
+  }
+
+  // The settings are used by the service which replaced the stopped service.
+  if (stopped_) return;
+
   Settings s;
   s.beginGroup(settings_group_);
   s.remove(kTokenType);
@@ -270,13 +303,11 @@ void OAuthenticator::ClearSession() {
   s.remove(kUserId);
   s.endGroup();
 
-  if (timer_refresh_login_->isActive()) {
-    timer_refresh_login_->stop();
-  }
-
 }
 
 void OAuthenticator::StartRefreshLoginTimer() {
+
+  if (stopped_) return;
 
   if (login_time_ > 0 && !refresh_token_.isEmpty() && expires_in_ > 0) {
     const qint64 time = std::max(1LL, expires_in_ - RefreshMarginSecs(expires_in_) - (QDateTime::currentSecsSinceEpoch() - login_time_));
@@ -300,7 +331,7 @@ void OAuthenticator::RefreshLoginTimerTimeout() {
 
 void OAuthenticator::ScheduleRefreshRetry() {
 
-  if (refresh_token_.isEmpty()) return;
+  if (stopped_ || refresh_token_.isEmpty()) return;
 
   refresh_retry_interval_ = refresh_retry_interval_ == 0 ? kMinRefreshRetryIntervalSecs : std::min(refresh_retry_interval_ * 2, kMaxRefreshRetryIntervalSecs);
   qLog(Debug) << settings_group_ << "Refreshing login failed, trying again in" << refresh_retry_interval_ << "seconds";
@@ -310,7 +341,7 @@ void OAuthenticator::ScheduleRefreshRetry() {
 
 bool OAuthenticator::RefreshAccessToken() {
 
-  if (client_id_.isEmpty() || refresh_token_.isEmpty()) return false;
+  if (stopped_ || client_id_.isEmpty() || refresh_token_.isEmpty()) return false;
 
   // Keep the backoff when refreshing failed, the retry timer refreshes again.
   // Otherwise every request rejected with the old access token would refresh right away.
@@ -350,6 +381,11 @@ QUrl OAuthenticator::EffectiveRedirectUrl() const {
 }
 
 void OAuthenticator::Authenticate() {
+
+  if (stopped_) {
+    Q_EMIT AuthenticationFinished(false, tr("The service was stopped."));
+    return;
+  }
 
   if (client_id_.isEmpty()) {
     Q_EMIT AuthenticationFinished(false, tr("Missing client ID"));
@@ -392,6 +428,8 @@ void OAuthenticator::Authenticate() {
   state_ = Utilities::CryptographicRandomString(32);
   if (port_type_ == PortType::PassInState && !local_redirect_server_.isNull()) {
     state_ += u'-' + QString::number(local_redirect_server_->port());
+  }
+  if (!local_redirect_server_.isNull()) {
   }
 
   if (!local_redirect_server_.isNull()) {
@@ -588,6 +626,8 @@ void OAuthenticator::RequestAccessToken(const QString &code, const QUrl &redirec
     timer_refresh_login_->stop();
   }
 
+  if (stopped_) return;
+
   ParamList params = ParamList() << Param(u"grant_type"_s, GrantType());
 
   if (!code.isEmpty()) {
@@ -622,7 +662,7 @@ void OAuthenticator::RerefreshAccessToken() {
     timer_refresh_login_->stop();
   }
 
-  if (client_id_.isEmpty() || refresh_token_.isEmpty()) {
+  if (stopped_ || client_id_.isEmpty() || refresh_token_.isEmpty()) {
     return;
   }
 

@@ -92,6 +92,10 @@ void WaveformProxyStyle::SetWaveformData(const QByteArray &data) {
 
   data_ = data;
   waveform_pixmap_dirty_ = true;  // Redraw next time
+
+  // The fade target is the waveform of the previous data, when the data changes while fading, like on a quick track change, the fade would continue with the previous waveform, and then jump to the new one.
+  fade_target_ = QPixmap();
+
   NextState();
   slider_->update();
 
@@ -172,9 +176,14 @@ bool WaveformProxyStyle::eventFilter(QObject *object, QEvent *event) {
         break;
 
       case QEvent::PaletteChange:
-        // The background and the bars come from the palette, which changes with the theme and the window backdrop.
+        // The palette was changed, we've got to render a new pixmap.
         waveform_pixmap_dirty_ = true;
-        slider_->update();
+        // The pixmaps of a fade are drawn again with the new palette, the normal slider always, the waveform when there's waveform data to draw it.
+        // Without waveform data, the waveform fading out is kept, it can't be drawn again.
+        fade_source_ = QPixmap();
+        if (!data_.isEmpty()) {
+          fade_target_ = QPixmap();
+        }
         break;
 
       default:
@@ -250,7 +259,8 @@ void WaveformProxyStyle::Render(const ComplexControl control, const QStyleOption
       }
 
       if (fade_target_.isNull()) {
-        if (state_ == State::FadingToOn) {
+        // The waveform fading out is drawn again too when there's data for it, like after a palette change.
+        if (!data_.isEmpty()) {
           EnsureWaveformRendered();
         }
         // Fade towards the unplayed bars; the split need not animate during the crossfade (the live composite takes over once the fade completes).

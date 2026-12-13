@@ -24,6 +24,8 @@
 
 #include "config.h"
 
+#include <vector>
+
 #include <QtGlobal>
 #include <QDataStream>
 #include <QByteArray>
@@ -64,7 +66,14 @@ class CommandlineOptions {
     ResizeWindow = 10
   };
 
-  bool Parse();
+  enum class ParseResult {
+    Run,
+    Exit,
+    Error,
+    CreateFingerprint
+  };
+
+  ParseResult Parse();
 
   bool is_empty() const;
   bool contains_play_options() const;
@@ -84,6 +93,7 @@ class CommandlineOptions {
   QString log_file() const { return log_file_; }
   QString playlist_name() const { return playlist_name_; }
   QString window_size() const { return window_size_; }
+  QString fingerprint_filename() const { return fingerprint_filename_; }
 
   // Importing from Strawberry or Clementine at startup. These are not sent to a running instance, the import needs Akousma to be closed.
   QString import_from() const { return import_from_; }
@@ -104,7 +114,7 @@ class CommandlineOptions {
 
  private:
   // These are "invalid" characters to pass to getopt_long for options that shouldn't have a short (single character) option.
-  enum LongOptions {
+  enum LongOptions : int {
     VolumeUp = 256,
     VolumeDown,
     SeekTo,
@@ -144,7 +154,7 @@ class CommandlineOptions {
 #ifdef Q_OS_WIN32
   LPWSTR *argv_;
 #else
-  char **argv_;
+  std::vector<char*> argv_;
 #endif
 
   UrlListAction url_list_action_;
@@ -176,6 +186,8 @@ class CommandlineOptions {
   QString import_settings_;
   bool reset_settings_;
   bool restarted_;
+
+  QString fingerprint_filename_;
 };
 
 QDataStream &operator<<(QDataStream &s, const CommandlineOptions &a);

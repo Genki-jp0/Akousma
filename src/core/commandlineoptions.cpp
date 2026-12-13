@@ -22,18 +22,16 @@
 #include "config.h"
 #include "version.h"
 
-#include <cstdlib>
 #include <iostream>
+#include <algorithm>
+#include <vector>
 
 #include <QtGlobal>
-
-#include <gst/gst.h>
 
 #ifdef Q_OS_WIN32
 #  include <windows.h>
 #endif
 
-#include <QObject>
 #include <QIODevice>
 #include <QDataStream>
 #include <QBuffer>
@@ -46,10 +44,6 @@
 
 #include "commandlineoptions.h"
 #include "core/logging.h"
-
-#ifdef HAVE_CHROMAPRINT
-#  include "engine/chromaprinter.h"
-#endif
 
 #ifdef HAVE_GETOPT_WIN
 #  define GETOPT_WIN_NO_COMPAT_MACROS
@@ -76,63 +70,66 @@ const wchar_t *GetOptArgument() { return optarg_w; }
 int GetOptIndex() { return optind; }
 #else
 using GetOptOption = ::option;
-int GetOptLong(const int argc, char **argv, const char *optstring, const GetOptOption *long_options) { return getopt_long(argc, argv, optstring, long_options, nullptr); }
+int GetOptLong(const int argc, std::vector<char*> &argv, const char *optstring, const GetOptOption *long_options) { return getopt_long(argc, argv.data(), optstring, long_options, nullptr); }
 const char *GetOptArgument() { return optarg; }
 int GetOptIndex() { return optind; }
 #endif
 
 constexpr char kHelpText[] =
-    "%1: akousma [%2] [%3]\n"
+    "Usage: akousma [options] [URL(s)]\n"
     "\n"
-    "%4:\n"
-    "  -p, --play                 %5\n"
-    "  -t, --play-pause           %6\n"
-    "  -u, --pause                %7\n"
-    "  -s, --stop                 %8\n"
-    "  -q, --stop-after-current   %9\n"
-    "  -r, --previous             %10\n"
-    "  -f, --next                 %11\n"
-    "  -v, --volume <value>       %12\n"
-    "  --volume-up                %13\n"
-    "  --volume-down              %14\n"
-    "  --volume-increase-by       %15\n"
-    "  --volume-decrease-by       %16\n"
-    "  --seek-to <seconds>        %17\n"
-    "  --seek-by <seconds>        %18\n"
-    "  --restart-or-previous      %19\n"
+    "Player options:\n"
+    "  -p, --play                 Start the playlist currently playing\n"
+    "  -t, --play-pause           Play if stopped, pause if playing\n"
+    "  -u, --pause                Pause playback\n"
+    "  -s, --stop                 Stop playback\n"
+    "  -q, --stop-after-current   Stop playback after current track\n"
+    "  -r, --previous             Skip backwards in playlist\n"
+    "  -f, --next                 Skip forwards in playlist\n"
+    "  -v, --volume <value>       Set the volume to <value> percent\n"
+    "  --volume-up                Increase the volume by 4 percent\n"
+    "  --volume-down              Decrease the volume by 4 percent\n"
+    "  --volume-increase-by       Increase the volume by <value> percent\n"
+    "  --volume-decrease-by       Decrease the volume by <value> percent\n"
+    "  --seek-to <seconds>        Seek the currently playing track to an absolute position\n"
+    "  --seek-by <seconds>        Seek the currently playing track by a relative amount\n"
+    "  --restart-or-previous      Restart the track, or play the previous track if within 8 seconds of start.\n"
     "\n"
-    "%20:\n"
-    "  -c, --create <name>        %21\n"
-    "  -a, --append               %22\n"
-    "  -l, --load                 %23\n"
-    "  -k, --play-track <n>       %24\n"
-    "  -i, --play-playlist <name> %25\n"
+    "Playlist options:\n"
+    "  -c, --create <name>        Create a new playlist with files\n"
+    "  -a, --append               Append files/URLs to the playlist\n"
+    "  -l, --load                 Loads files/URLs, replacing current playlist\n"
+    "  -k, --play-track <n>       Play the <n>th track in the playlist\n"
+    "  -i, --play-playlist <name> Play given playlist\n"
     "\n"
-    "%26:\n"
-    "  -o, --show-osd             %27\n"
-    "  -y, --toggle-pretty-osd    %28\n"
-    "  -g, --language <lang>      %29\n"
-    "  -w, --resize-window <WxH>  %30\n"
-    "      --quiet                %31\n"
-    "      --verbose              %32\n"
-    "      --log-levels <levels>  %33\n"
-    "      --log-file <file>      %45\n"
-    "      --version              %34\n"
-    "      --create-fingerprint <filename>  %35\n"
+    "Other options:\n"
+    "  -o, --show-osd             Display the on-screen-display\n"
+    "  -y, --toggle-pretty-osd    Toggle visibility for the pretty on-screen-display\n"
+    "  -g, --language <lang>      Change the language\n"
+    "  -w, --resize-window <WxH>  Resize the window\n"
+    "      --quiet                Equivalent to --log-levels *:1\n"
+    "      --verbose              Equivalent to --log-levels *:3\n"
+    "      --log-levels <levels>  Comma separated list of class:level, level is 0-3\n"
+    "      --log-file <file>      Also write the log to <file> (appended), e.g. on Windows, where Akousma has no console\n"
+    "      --version              Print out version information\n"
+    "      --create-fingerprint <filename>  Create fingerprint\n"
     "\n"
-    "%36:\n"
-    "      --import-from <player>  %37\n"
-    "      --import-items <items>  %38\n"
-    "      --import-quiet          %39\n"
-    "      --import-passwords      %40\n"
-    "      --skip-import-prompt    %46\n"
+    "Import options:\n"
+    "      --import-from <player>  Import from strawberry, clementine or auto before starting, Akousma must not be running\n"
+    "      --import-items <items>  Comma separated list of settings, collection, covers or all (the default)\n"
+    "      --import-quiet          Import without asking and exit, for installers\n"
+    "      --import-passwords      Also import saved passwords and logins (off by default)\n"
+    "      --skip-import-prompt    Don't offer the import on the first start and exit, for installers when the import was declined\n"
     "\n"
-    "%41:\n"
-    "      --export-settings <file>  %42\n"
-    "      --import-settings <file>  %43\n"
-    "      --reset-settings          %44\n";
+    "Settings options:\n"
+    "      --export-settings <file>  Export the settings to a file, without passwords and logins, and exit\n"
+    "      --import-settings <file>  Back up the settings, replace them with an exported file and exit, Akousma must not be running\n"
+    "      --reset-settings          Back up the settings, reset them to the defaults and exit, Akousma must not be running\n";
 
 constexpr char kVersionText[] = "Akousma %1\nBased on %2";
+
+// The volume is a percentage, so a larger change isn't useful, and limiting it prevents an integer overflow when it's negated or added to the volume.
+constexpr int kMaxVolumeModifier = 100;
 
 }  // namespace
 
@@ -140,8 +137,6 @@ CommandlineOptions::CommandlineOptions(int argc, char **argv)
     : argc_(argc),
 #ifdef Q_OS_WIN32
       argv_(nullptr),
-#else
-      argv_(argv),
 #endif
       url_list_action_(UrlListAction::None),
       player_action_(PlayerAction::None),
@@ -174,6 +169,14 @@ CommandlineOptions::CommandlineOptions(int argc, char **argv)
       qLog(Error) << "Failed to read the command line arguments";
     }
   }
+#else
+  if (argv) {
+    argv_.assign(argv, argv + argc);
+  }
+  else {
+    argc_ = 0;
+  }
+  argv_.push_back(nullptr);
 #endif
 
 #ifdef Q_OS_MACOS
@@ -191,17 +194,20 @@ void CommandlineOptions::RemoveArg(const QString &starts_with, int count) {
   for (int i = 0; i < argc_; ++i) {
     const QString opt = OptArgToString(argv_[i]);
     if (opt.startsWith(starts_with)) {
-      for (int j = i; j < argc_ - count + 1; ++j) {
-        argv_[j] = argv_[j + count];
+      // The option can be the last argument without its value.
+      const int removed_count = std::min(count, argc_ - i);
+      for (int j = i; j + removed_count < argc_; ++j) {
+        argv_[j] = argv_[j + removed_count];
       }
-      argc_ -= count;
+      argc_ -= removed_count;
+      argv_[argc_] = nullptr;
       break;
     }
   }
 
 }
 
-bool CommandlineOptions::Parse() {
+CommandlineOptions::ParseResult CommandlineOptions::Parse() {
 
 #ifdef Q_OS_WIN32
 #  define OPTSTR(s) L##s
@@ -265,59 +271,9 @@ bool CommandlineOptions::Parse() {
     if (c == -1) break;
 
     switch (c) {
-      case 'h':{
-        QString translated_help_text = QString::fromUtf8(kHelpText)
-                .arg(QObject::tr("Usage"),
-                     QObject::tr("options"),
-                     QObject::tr("URL(s)"),
-                     QObject::tr("Player options"),
-                     QObject::tr("Start the playlist currently playing"),
-                     QObject::tr("Play if stopped, pause if playing"),
-                     QObject::tr("Pause playback"),
-                     QObject::tr("Stop playback"),
-                     QObject::tr("Stop playback after current track"),
-                     QObject::tr("Skip backwards in playlist"),
-                     QObject::tr("Skip forwards in playlist"),
-                     QObject::tr("Set the volume to <value> percent"),
-                     QObject::tr("Increase the volume by 4 percent"),
-                     QObject::tr("Decrease the volume by 4 percent"),
-                     QObject::tr("Increase the volume by <value> percent"),
-                     QObject::tr("Decrease the volume by <value> percent"),
-                     QObject::tr("Seek the currently playing track to an absolute position"),
-                     QObject::tr("Seek the currently playing track by a relative amount"),
-                     QObject::tr("Restart the track, or play the previous track if within 8 seconds of start."),
-                     QObject::tr("Playlist options"),
-                     QObject::tr("Create a new playlist with files"),
-                     QObject::tr("Append files/URLs to the playlist"),
-                     QObject::tr("Loads files/URLs, replacing current playlist"),
-                     QObject::tr("Play the <n>th track in the playlist"),
-                     QObject::tr("Play given playlist"),
-                     QObject::tr("Other options"),
-                     QObject::tr("Display the on-screen-display"),
-                     QObject::tr("Toggle visibility for the pretty on-screen-display"),
-                     QObject::tr("Change the language"),
-                     QObject::tr("Resize the window"),
-                     QObject::tr("Equivalent to --log-levels *:1"),
-                     QObject::tr("Equivalent to --log-levels *:3"),
-                     QObject::tr("Comma separated list of class:level, level is 0-3"),
-                     QObject::tr("Print out version information"),
-                     QObject::tr("Create fingerprint"),
-                     QObject::tr("Import options"),
-                     QObject::tr("Import from strawberry, clementine or auto before starting, Akousma must not be running"),
-                     QObject::tr("Comma separated list of settings, collection, covers or all (the default)"),
-                     QObject::tr("Import without asking and exit, for installers"),
-                     QObject::tr("Also import saved passwords and logins (off by default)"),
-                     QObject::tr("Settings options"),
-                     QObject::tr("Export the settings to a file, without passwords and logins, and exit"),
-                     QObject::tr("Back up the settings, replace them with an exported file and exit, Akousma must not be running"),
-                     QObject::tr("Back up the settings, reset them to the defaults and exit, Akousma must not be running"),
-                     QObject::tr("Also write the log to <file> (appended), e.g. on Windows, where Akousma has no console"),
-                     QObject::tr("Don't offer the import on the first start and exit, for installers when the import was declined")
-                     );
-
-        std::cout << translated_help_text.toLocal8Bit().constData();
-        return false;
-      }
+      case 'h':
+        std::cout << kHelpText;
+        return ParseResult::Exit;
 
       case 'p':
         player_action_ = PlayerAction::Play;
@@ -384,7 +340,7 @@ bool CommandlineOptions::Parse() {
       case LongOptions::Version:{
         QString version_text = QString::fromUtf8(kVersionText).arg(QLatin1String(AKOUSMA_VERSION_DISPLAY), QLatin1String(AKOUSMA_BASE_STRAWBERRY_DISPLAY));
         std::cout << version_text.toLocal8Bit().constData() << std::endl;
-        std::exit(0);
+        return ParseResult::Exit;
       }
       case 'v':
         set_volume_ = OptArgToString(option_argument).toInt(&ok);
@@ -392,12 +348,12 @@ bool CommandlineOptions::Parse() {
         break;
 
       case LongOptions::VolumeIncreaseBy:
-        volume_modifier_ = OptArgToString(option_argument).toInt(&ok);
+        volume_modifier_ = std::clamp(OptArgToString(option_argument).toInt(&ok), -kMaxVolumeModifier, kMaxVolumeModifier);
         if (!ok) volume_modifier_ = 0;
         break;
 
       case LongOptions::VolumeDecreaseBy:
-        volume_modifier_ = -OptArgToString(option_argument).toInt(&ok);
+        volume_modifier_ = -std::clamp(OptArgToString(option_argument).toInt(&ok), -kMaxVolumeModifier, kMaxVolumeModifier);
         if (!ok) volume_modifier_ = 0;
         break;
 
@@ -461,21 +417,13 @@ bool CommandlineOptions::Parse() {
         player_action_ = PlayerAction::ResizeWindow;
         break;
 
-      case LongOptions::CreateFingerPrint:{
-#ifdef HAVE_CHROMAPRINT
-        gst_init(nullptr, nullptr);
-        Chromaprinter chromaprinter(OptArgToString(option_argument));
-        const QString fingerprint = chromaprinter.CreateFingerprint();
-        if (!fingerprint.isEmpty()) {
-          std::cout << fingerprint.toLocal8Bit().toStdString() << std::endl;
-        }
-#endif
-        exit(0);
-      }
+      case LongOptions::CreateFingerPrint:
+        fingerprint_filename_ = OptArgToString(option_argument);
+        return ParseResult::CreateFingerprint;
 
       case '?':
       default:
-        return false;
+        return ParseResult::Error;
     }
   }
 
@@ -491,7 +439,7 @@ bool CommandlineOptions::Parse() {
     }
   }
 
-  return true;
+  return ParseResult::Run;
 
 }
 

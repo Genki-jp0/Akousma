@@ -56,6 +56,7 @@ class Player : public PlayerInterface {
   Q_OBJECT
 
   friend class PlayerTest;
+  friend class DiscordRichPresenceTest;
 
  public:
   explicit Player(const SharedPtr<TaskManager> task_manager, const SharedPtr<UrlHandlers> url_handlers, const SharedPtr<PlaylistManager> playlist_manager, QObject *parent = nullptr);
@@ -118,10 +119,9 @@ class Player : public PlayerInterface {
   void ShowOSD() override;
   void TogglePrettyOSD();
 
-  void HandleAuthentication();
-
  private Q_SLOTS:
   void UrlHandlerRegistered(UrlHandler *url_handler) const;
+  void UrlHandlerUnregistered(UrlHandler *url_handler);
 
   void EngineStateChanged(const EngineBase::State);
   void EngineMetadataReceived(const EngineMetadata &engine_metadata);
@@ -141,7 +141,8 @@ class Player : public PlayerInterface {
   void HandleLoadResult(const UrlHandler::LoadResult &result);
 
  private:
-  void ResumePlayback();
+  // Returns false when the playlist of the saved playback isn't open anymore.
+  bool ResumePlayback();
 
   // Returns true if we were supposed to stop after this track.
   bool HandleStopAfter(const Playlist::AutoScroll autoscroll);
@@ -151,6 +152,13 @@ class Player : public PlayerInterface {
   StreamTlsVerification TlsVerification(const QUrl &media_url) const;
 
   void UnPause();
+
+  // Returns the state of the current track, also while its URL is loading, when the engine still has the state of the previous track.
+  EngineBase::State PlaybackState() const;
+
+  // Pauses or continues while the URL of the current track is loading, so the track starts paused or playing when it's loaded.
+  void PauseLoadingTrack();
+  void UnPauseLoadingTrack();
 
   void SetMuted(const bool mute);
 

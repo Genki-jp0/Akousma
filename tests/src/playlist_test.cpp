@@ -39,9 +39,10 @@
 #include "playlist/songplaylistitem.h"
 #include "queue/queue.h"
 #include "smartplaylists/playlistgenerator.h"
-#include "tagreader/tagreaderclient.h"
-#include "tagreader/tagreaderreply.h"
-#include "tagreader/tagreaderresult.h"
+#include "smartplaylists/playlistgeneratormimedata.h"
+#include "tagger/taggerclient.h"
+#include "tagger/taggerreply.h"
+#include "tagger/taggerresult.h"
 #include "mock_settingsprovider.h"
 #include "mock_playlistitem.h"
 
@@ -53,6 +54,7 @@
 #include <QIODevice>
 #include <QSet>
 #include <QSignalSpy>
+#include <QTest>
 #include <QStringList>
 #include <QPersistentModelIndex>
 #include <QTemporaryDir>
@@ -87,7 +89,7 @@ class BlockingDynamicGenerator : public PlaylistGenerator {
   int GetDynamicFuture() override { return future_; }
 
   PlaylistItemPtrList Generate() override {
-    if (block_generate_) release_.acquire();
+    if (block_generate_) Acquire();
     return MakeItems(future_ + 1);
   }
 
@@ -96,17 +98,33 @@ class BlockingDynamicGenerator : public PlaylistGenerator {
     const int active = active_.fetchAndAddRelaxed(1) + 1;
     int max_active = max_active_.loadRelaxed();
     while (active > max_active && !max_active_.testAndSetRelaxed(max_active, active, max_active)) {}
-    release_.acquire();
+    Acquire();
     const PlaylistItemPtrList items = generate_more_empty_ ? PlaylistItemPtrList() : MakeItems(count);
     active_.fetchAndSubRelaxed(1);
     return items;
   }
 
   void Release(const int count) { release_.release(count); }
+
+  // Releases the requests still blocked, and doesn't block later ones, so no request is left blocked in a thread of the thread pool when a test returns early.
+  void ReleaseAll() {
+    released_all_.storeRelease(1);
+    const int waiting = waiting_.loadAcquire();
+    if (waiting > 0) release_.release(waiting);
+  }
   int requested() const { return requested_.loadRelaxed(); }
   int max_active() const { return max_active_.loadRelaxed(); }
 
  private:
+  void Acquire() {
+    // Counted as waiting before checking whether all are released, so ReleaseAll() either sees it waiting or it sees ReleaseAll().
+    waiting_.fetchAndAddOrdered(1);
+    if (released_all_.loadAcquire() == 0) {
+      release_.acquire();
+    }
+    waiting_.fetchAndSubOrdered(1);
+  }
+
   PlaylistItemPtrList MakeItems(const int count) {
     PlaylistItemPtrList items;
     for (int i = 0; i < count; ++i) {
@@ -127,27 +145,40 @@ class BlockingDynamicGenerator : public PlaylistGenerator {
   QAtomicInt active_;
   QAtomicInt max_active_;
   QAtomicInt next_;
+  QAtomicInt waiting_;
+  QAtomicInt released_all_;
+};
+
+// Releases all the requests of the generator when the test returns, also when an assertion fails before the test releases them.
+class GeneratorReleaser {
+ public:
+  explicit GeneratorReleaser(SharedPtr<BlockingDynamicGenerator> generator) : generator_(generator) {}
+  ~GeneratorReleaser() { generator_->ReleaseAll(); }
+
+ private:
+  Q_DISABLE_COPY_MOVE(GeneratorReleaser)
+  SharedPtr<BlockingDynamicGenerator> generator_;
 };
 
 // Declared at file scope (rather than inside the anonymous namespace below, where the TEST_F-generated fixture subclasses live) so that Playlist's "friend class PlaylistTest;" resolves to this exact class.
 // C++ friendship isn't inherited, so tests that need access to Playlist's private members go through the CallXxx() helpers below rather than calling them directly from a TEST_F body.
 class PlaylistTest : public ::testing::Test {
  protected:
-  // tagreader_client_/tagreader_client_thread_ are declared (and so, per C++ member initialization order, constructed) before playlist_ below: Playlist::tagreader_client_ is a const member set once at construction time, from the SharedPtr this fixture passes in here - so the real TagReaderClient must already exist by then.
-  // ReloadItem()'s background task takes that same SharedPtr through Playlist rather than reaching for a process-wide singleton, so constructing and tearing this down per test (like tagreader_test.cpp does) is safe - there is no shared global state left for one test's teardown to leave dangling for another.
+  // tagger_client_/tagger_client_thread_ are declared (and so, per C++ member initialization order, constructed) before playlist_ below: Playlist::tagger_client_ is a const member set once at construction time, from the SharedPtr this fixture passes in here - so the real TaggerClient must already exist by then.
+  // ReloadItem()'s background task takes that same SharedPtr through Playlist rather than reaching for a process-wide singleton, so constructing and tearing this down per test (like tagger_test.cpp does) is safe - there is no shared global state left for one test's teardown to leave dangling for another.
   PlaylistTest()
-      : tagreader_client_(new TagReaderClient()),
-        tagreader_client_thread_(new QThread()),
-        playlist_(nullptr, nullptr, nullptr, nullptr, tagreader_client_, 1),
+      : tagger_client_(new TaggerClient()),
+        tagger_client_thread_(new QThread()),
+        playlist_(nullptr, nullptr, nullptr, nullptr, tagger_client_, 1),
         sequence_(nullptr, new DummySettingsProvider) {
-    tagreader_client_->moveToThread(tagreader_client_thread_);
-    tagreader_client_thread_->start();
+    tagger_client_->moveToThread(tagger_client_thread_);
+    tagger_client_thread_->start();
   }
 
   ~PlaylistTest() override {
-    tagreader_client_thread_->exit();
-    tagreader_client_thread_->wait(5000);
-    delete tagreader_client_thread_;
+    tagger_client_thread_->exit();
+    tagger_client_thread_->wait(5000);
+    delete tagger_client_thread_;
   }
 
   void SetUp() override {
@@ -180,12 +211,12 @@ class PlaylistTest : public ::testing::Test {
   }
 
   // Forwards to the private Playlist::ReloadItemComplete(), to let tests exercise the save-generation staleness check directly instead of via a real asynchronous write-then-reread round trip.
-  void CallReloadItemComplete(const QPersistentModelIndex &idx, const PlaylistItemPtr &item, const Song &new_metadata, const bool saved, const quint64 save_generation, const Song &fallback_metadata = Song()) {
-    playlist_.ReloadItemComplete(idx, item, new_metadata, saved, save_generation, fallback_metadata);
+  void CallReloadItemComplete(const QPersistentModelIndex &idx, const PlaylistItemPtr &item, const Song &new_metadata, const quint64 save_generation, const Song &fallback_metadata = Song()) {
+    playlist_.ReloadItemComplete(idx, item, new_metadata, save_generation, fallback_metadata);
   }
 
-  // Forwards to the private Playlist::SaveItemComplete(), to let tests exercise the write-failure path directly instead of via a real asynchronous tag write. On failure this now triggers a real (asynchronous) ReloadItem(), so callers must pump the event loop (see WaitForEditingFinished()) for the result to apply.
-  void CallSaveItemComplete(TagReaderReplyPtr reply, const QPersistentModelIndex &idx, const PlaylistItemPtr &item, const quint64 save_generation, const Song &pre_edit_metadata) {
+  // Forwards to the private Playlist::SaveItemComplete(), to let tests exercise the write-failure path directly instead of via a real asynchronous tag write. On failure this now triggers a real (asynchronous) ReloadItem(), so callers must pump the event loop (see WaitFor()) for the result to apply.
+  void CallSaveItemComplete(TaggerReplyPtr reply, const QPersistentModelIndex &idx, const PlaylistItemPtr &item, const quint64 save_generation, const Song &pre_edit_metadata) {
     playlist_.SaveItemComplete(reply, idx, item, save_generation, pre_edit_metadata);
   }
 
@@ -237,6 +268,15 @@ class PlaylistTest : public ::testing::Test {
     return true;
   }
 
+  // Starts a dynamic playlist, and advances it, so one more item is being generated, blocked in the generator.
+  static void StartDynamicPlaylistGeneratingMore(Playlist *playlist, SharedPtr<BlockingDynamicGenerator> generator, const int future) {
+    playlist->InsertSmartPlaylist(generator);
+    ASSERT_TRUE(WaitFor([playlist, future]() { return playlist->rowCount() == future + 1; }));
+    playlist->set_current_row(0);
+    playlist->set_current_row(1);
+    ASSERT_TRUE(WaitFor([&generator]() { return generator->requested() == 1; }));
+  }
+
   // Forwards to the private Playlist::RemoveItemsNotInQueue(), which is otherwise only reachable through repopulating a dynamic playlist.
   void CallRemoveItemsNotInQueue() {
     playlist_.RemoveItemsNotInQueue();
@@ -247,7 +287,7 @@ class PlaylistTest : public ::testing::Test {
     return playlist_.removeRows(rows);
   }
 
-  // Blocks until the given playlist emits RestoreFinished, bounded by timeout_ms like WaitForEditingFinished().
+  // Blocks until the given playlist emits RestoreFinished, bounded by timeout_ms, so a restore that never finishes fails the test instead of hanging the whole run.
   static void WaitForRestoreFinished(Playlist *playlist, const int timeout_ms = 5000) {
     QEventLoop loop;
     QObject::connect(playlist, &Playlist::RestoreFinished, &loop, &QEventLoop::quit);
@@ -273,25 +313,9 @@ class PlaylistTest : public ::testing::Test {
     return playlist.data(playlist.index(row, static_cast<int>(Playlist::Column::Title))).toString();
   }
 
-  // Blocks until Playlist::EditingFinished fires, i.e. until an in-flight ReloadItem()'s background reload has completed and ReloadItemComplete() has run.
-  // Bounded by timeout_ms so a regression that stops EditingFinished from firing (or a reload that never completes) fails the test instead of hanging the whole run indefinitely, which would otherwise take down CI.
-  void WaitForEditingFinished(const int timeout_ms = 5000) {
-    QEventLoop loop;
-    QObject::connect(&playlist_, &Playlist::EditingFinished, &loop, &QEventLoop::quit);
-    bool timed_out = false;
-    QTimer::singleShot(timeout_ms, &loop, [&loop, &timed_out]() {
-      timed_out = true;
-      loop.quit();
-    });
-    loop.exec();
-    if (timed_out) {
-      FAIL() << "Timed out after " << timeout_ms << " ms waiting for Playlist::EditingFinished";
-    }
-  }
-
   // Declaration order matters here: these must precede playlist_ so they are constructed first - see the comment above the constructor.
-  SharedPtr<TagReaderClient> tagreader_client_;
-  QThread *tagreader_client_thread_;
+  SharedPtr<TaggerClient> tagger_client_;
+  QThread *tagger_client_thread_;
 
   Playlist playlist_;
   PlaylistSequence sequence_;
@@ -554,11 +578,12 @@ TEST_F(PlaylistTest, InsertAtRowPastEnd) {
 TEST_F(PlaylistTest, DynamicPlaylistAdvancingWhileGeneratingDoesNotGenerateTooMany) {
 
   SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
-  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
   playlist.set_sequence(&sequence_);
 
   constexpr int kFuture = 3;
   SharedPtr<BlockingDynamicGenerator> generator = std::make_shared<BlockingDynamicGenerator>(kFuture);
+  const GeneratorReleaser generator_releaser(generator);
   playlist.InsertSmartPlaylist(generator);
   ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == kFuture + 1; }));
   ASSERT_TRUE(playlist.is_dynamic());
@@ -597,7 +622,7 @@ TEST_F(PlaylistTest, DynamicPlaylistAdvancingWhileGeneratingDoesNotGenerateTooMa
 TEST_F(PlaylistTest, DynamicPlaylistAdvancingWhileInitialGenerationDoesNotGenerateMore) {
 
   SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
-  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
   playlist.set_sequence(&sequence_);
 
   // A playlist which is already playing.
@@ -607,6 +632,7 @@ TEST_F(PlaylistTest, DynamicPlaylistAdvancingWhileInitialGenerationDoesNotGenera
   // Inserting a dynamic playlist generates its future, which blocks in the generator.
   constexpr int kFuture = 3;
   SharedPtr<BlockingDynamicGenerator> generator = std::make_shared<BlockingDynamicGenerator>(kFuture, true);
+  const GeneratorReleaser generator_releaser(generator);
   playlist.InsertSmartPlaylist(generator);
   ASSERT_TRUE(playlist.is_dynamic());
   EXPECT_EQ(kFuture, DynamicItemsPending(playlist));
@@ -626,11 +652,12 @@ TEST_F(PlaylistTest, DynamicPlaylistAdvancingWhileInitialGenerationDoesNotGenera
 TEST_F(PlaylistTest, DynamicPlaylistReplacedWhileGeneratingDoesNotCountOldItems) {
 
   SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
-  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
   playlist.set_sequence(&sequence_);
 
   constexpr int kFuture = 3;
   SharedPtr<BlockingDynamicGenerator> old_generator = std::make_shared<BlockingDynamicGenerator>(kFuture);
+  const GeneratorReleaser old_generator_releaser(old_generator);
   playlist.InsertSmartPlaylist(old_generator);
   ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == kFuture + 1; }));
 
@@ -641,6 +668,7 @@ TEST_F(PlaylistTest, DynamicPlaylistReplacedWhileGeneratingDoesNotCountOldItems)
 
   // Replacing the dynamic playlist does not count the item still being generated for the old one.
   SharedPtr<BlockingDynamicGenerator> new_generator = std::make_shared<BlockingDynamicGenerator>(kFuture);
+  const GeneratorReleaser new_generator_releaser(new_generator);
   playlist.InsertSmartPlaylist(new_generator);
   ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == 2 * (kFuture + 1); }));
   EXPECT_EQ(0, DynamicItemsPending(playlist));
@@ -648,27 +676,29 @@ TEST_F(PlaylistTest, DynamicPlaylistReplacedWhileGeneratingDoesNotCountOldItems)
   playlist.ExpandDynamicPlaylist();
   EXPECT_EQ(5, DynamicItemsPending(playlist));
 
-  // Finishing the old request does not change the count for the new dynamic playlist.
+  // Finishing the old request does not change the count for the new dynamic playlist, and its item is not inserted.
   old_generator->Release(1);
-  ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == 2 * (kFuture + 1) + 1; }));
+  ASSERT_TRUE(WaitFor([&task_manager]() { return task_manager->GetTasks().count() == 1; }));
   QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
   EXPECT_EQ(5, DynamicItemsPending(playlist));
+  EXPECT_EQ(2 * (kFuture + 1), playlist.rowCount());
 
   new_generator->Release(1);
   ASSERT_TRUE(WaitFor([&playlist]() { return DynamicItemsPending(playlist) == 0; }));
-  EXPECT_EQ(2 * (kFuture + 1) + 1 + 5, playlist.rowCount());
+  EXPECT_EQ(2 * (kFuture + 1) + 5, playlist.rowCount());
 
 }
 
 TEST_F(PlaylistTest, DynamicPlaylistReplacedWhileGeneratingIsNotTurnedOffByOldEmptyResult) {
 
   SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
-  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
   playlist.set_sequence(&sequence_);
 
   // The old dynamic playlist has no more items.
   constexpr int kFuture = 3;
   SharedPtr<BlockingDynamicGenerator> old_generator = std::make_shared<BlockingDynamicGenerator>(kFuture, false, true);
+  const GeneratorReleaser old_generator_releaser(old_generator);
   playlist.InsertSmartPlaylist(old_generator);
   ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == kFuture + 1; }));
 
@@ -678,6 +708,7 @@ TEST_F(PlaylistTest, DynamicPlaylistReplacedWhileGeneratingIsNotTurnedOffByOldEm
   EXPECT_TRUE(WaitFor([&old_generator]() { return old_generator->requested() == 1; }));
 
   SharedPtr<BlockingDynamicGenerator> new_generator = std::make_shared<BlockingDynamicGenerator>(kFuture);
+  const GeneratorReleaser new_generator_releaser(new_generator);
   playlist.InsertSmartPlaylist(new_generator);
   ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == 2 * (kFuture + 1); }));
 
@@ -686,6 +717,93 @@ TEST_F(PlaylistTest, DynamicPlaylistReplacedWhileGeneratingIsNotTurnedOffByOldEm
   ASSERT_TRUE(WaitFor([&task_manager]() { return task_manager->GetTasks().isEmpty(); }));
   EXPECT_TRUE(playlist.is_dynamic());
   EXPECT_EQ(2 * (kFuture + 1), playlist.rowCount());
+
+}
+
+// Regression test: items still being generated when the playlist was cleared were inserted in the cleared playlist.
+TEST_F(PlaylistTest, DynamicPlaylistClearedWhileGeneratingDoesNotInsertOldItems) {
+
+  SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
+  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
+  playlist.set_sequence(&sequence_);
+
+  constexpr int kFuture = 3;
+  SharedPtr<BlockingDynamicGenerator> generator = std::make_shared<BlockingDynamicGenerator>(kFuture);
+  const GeneratorReleaser generator_releaser(generator);
+  StartDynamicPlaylistGeneratingMore(&playlist, generator, kFuture);
+  if (HasFatalFailure()) return;
+
+  playlist.Clear();
+  ASSERT_EQ(0, playlist.rowCount());
+
+  generator->Release(1);
+  ASSERT_TRUE(WaitFor([&task_manager]() { return task_manager->GetTasks().isEmpty(); }));
+  EXPECT_EQ(0, playlist.rowCount());
+  EXPECT_FALSE(playlist.is_dynamic());
+
+}
+
+// Regression test: items still being generated when the dynamic playlist was turned off were inserted in the playlist which was no longer dynamic.
+TEST_F(PlaylistTest, DynamicPlaylistTurnedOffWhileGeneratingDoesNotInsertOldItems) {
+
+  SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
+  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
+  playlist.set_sequence(&sequence_);
+
+  constexpr int kFuture = 3;
+  SharedPtr<BlockingDynamicGenerator> generator = std::make_shared<BlockingDynamicGenerator>(kFuture);
+  const GeneratorReleaser generator_releaser(generator);
+  StartDynamicPlaylistGeneratingMore(&playlist, generator, kFuture);
+  if (HasFatalFailure()) return;
+
+  playlist.TurnOffDynamicPlaylist();
+
+  generator->Release(1);
+  ASSERT_TRUE(WaitFor([&task_manager]() { return task_manager->GetTasks().isEmpty(); }));
+  EXPECT_EQ(kFuture + 1, playlist.rowCount());
+
+}
+
+// Regression test: items still being generated when the dynamic playlist was repopulated were inserted after the new items, so the future had more items than set.
+TEST_F(PlaylistTest, DynamicPlaylistRepopulatedWhileGeneratingDoesNotInsertOldItems) {
+
+  SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
+  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
+  playlist.set_sequence(&sequence_);
+
+  constexpr int kFuture = 3;
+  SharedPtr<BlockingDynamicGenerator> generator = std::make_shared<BlockingDynamicGenerator>(kFuture);
+  const GeneratorReleaser generator_releaser(generator);
+  StartDynamicPlaylistGeneratingMore(&playlist, generator, kFuture);
+  if (HasFatalFailure()) return;
+
+  // The current item is kept, the new items are added after it.
+  playlist.RepopulateDynamicPlaylist();
+  constexpr int rows_after_repopulate = 1 + kFuture + 1;
+  ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == rows_after_repopulate; }));
+
+  generator->Release(1);
+  ASSERT_TRUE(WaitFor([&task_manager]() { return task_manager->GetTasks().isEmpty(); }));
+  EXPECT_EQ(rows_after_repopulate, playlist.rowCount());
+  EXPECT_TRUE(playlist.is_dynamic());
+
+}
+
+// Regression test: the task for loading the smart playlist was not finished when the playlist was deleted while the items were generated, like when closing the playlist, so it stayed in the status bar.
+TEST_F(PlaylistTest, DeletingPlaylistWhileGeneratingFinishesTask) {
+
+  SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
+  std::unique_ptr<Playlist> playlist = std::make_unique<Playlist>(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
+  playlist->set_sequence(&sequence_);
+
+  constexpr int kFuture = 3;
+  SharedPtr<BlockingDynamicGenerator> generator = std::make_shared<BlockingDynamicGenerator>(kFuture, true);
+  const GeneratorReleaser generator_releaser(generator);
+  playlist->InsertSmartPlaylist(generator);
+  ASSERT_EQ(1, task_manager->GetTasks().count());
+
+  playlist.reset();
+  EXPECT_TRUE(task_manager->GetTasks().isEmpty());
 
 }
 
@@ -795,12 +913,26 @@ TEST_F(PlaylistTest, UndoMultiRemove) {
 
   ASSERT_EQ(0, playlist_.rowCount(QModelIndex()));
 
-  // Undo removing all 3 items
+  // Separate removals are undone separately, first removing the 2 items.
   ASSERT_TRUE(playlist_.undo_stack()->canUndo());
-  EXPECT_EQ(u"remove 3 songs"_s, playlist_.undo_stack()->undoText());
+  EXPECT_EQ(u"remove 2 songs"_s, playlist_.undo_stack()->undoText());
+  playlist_.undo_stack()->undo();
+  ASSERT_EQ(2, playlist_.rowCount(QModelIndex()));
+  EXPECT_EQ(u"One"_s, TitleAt(playlist_, 0));
+  EXPECT_EQ(u"Three"_s, TitleAt(playlist_, 1));
 
+  // Then removing the 1 item.
+  ASSERT_TRUE(playlist_.undo_stack()->canUndo());
+  EXPECT_EQ(u"remove 1 songs"_s, playlist_.undo_stack()->undoText());
   playlist_.undo_stack()->undo();
   ASSERT_EQ(3, playlist_.rowCount(QModelIndex()));
+  EXPECT_EQ(u"One"_s, TitleAt(playlist_, 0));
+  EXPECT_EQ(u"Two"_s, TitleAt(playlist_, 1));
+  EXPECT_EQ(u"Three"_s, TitleAt(playlist_, 2));
+
+  // Undoing again would undo adding the items.
+  ASSERT_TRUE(playlist_.undo_stack()->canUndo());
+  EXPECT_EQ(u"add 3 songs"_s, playlist_.undo_stack()->undoText());
 
 }
 
@@ -852,6 +984,39 @@ TEST_F(PlaylistTest, UndoRemoveOldCurrent) {
   playlist_.undo_stack()->undo();
   EXPECT_EQ(-1, playlist_.current_row());
   EXPECT_EQ(-1, playlist_.last_played_row());
+
+}
+
+TEST_F(PlaylistTest, ShuffleKeepsAllItemsWithTheCurrentItemFirst) {
+
+  PlaylistItemPtrList items;
+  QStringList titles;
+  for (int i = 0; i < 20; ++i) {
+    titles << u"Item "_s + QString::number(i);
+    items << MakeMockItemP(titles.last());
+  }
+  playlist_.InsertItems(items);
+  playlist_.set_current_row(5);
+
+  // The chance of 19 items keeping their order 5 times is 1 in (19!)^5.
+  bool order_changed = false;
+  for (int shuffle = 0; shuffle < 5; ++shuffle) {
+    playlist_.Shuffle();
+    ASSERT_EQ(0, playlist_.current_row());
+    EXPECT_EQ(u"Item 5"_s, playlist_.current_item()->EffectiveMetadata().title());
+    QStringList shuffled_titles;
+    for (int row = 0; row < playlist_.rowCount(); ++row) {
+      shuffled_titles << playlist_.item_at(row)->EffectiveMetadata().title();
+    }
+    QStringList unshuffled_order = titles;
+    unshuffled_order.swapItemsAt(0, 5);
+    if (shuffled_titles != unshuffled_order) order_changed = true;
+    shuffled_titles.sort();
+    QStringList sorted_titles = titles;
+    sorted_titles.sort();
+    EXPECT_EQ(sorted_titles, shuffled_titles);
+  }
+  EXPECT_TRUE(order_changed);
 
 }
 
@@ -1032,11 +1197,11 @@ TEST_F(PlaylistTest, StaleReloadCompletionDoesNotClobberNewerEdit) {
   metadata_edit_two.set_artist(u"EditTwoArtist"_s);
 
   // The second (newer) edit's reload completes first.
-  CallReloadItemComplete(idx, item, metadata_edit_two, true, generation_edit_two);
+  CallReloadItemComplete(idx, item, metadata_edit_two, generation_edit_two);
   EXPECT_EQ(u"EditTwoArtist"_s, item->OriginalMetadata().artist());
 
   // The first edit's reload, started earlier but slower, completes afterwards. Its captured generation no longer matches the item's current generation, so this stale completion must be discarded rather than clobbering the newer edit.
-  CallReloadItemComplete(idx, item, metadata_edit_one, true, generation_edit_one);
+  CallReloadItemComplete(idx, item, metadata_edit_one, generation_edit_one);
   EXPECT_EQ(u"EditTwoArtist"_s, item->OriginalMetadata().artist());
 
 }
@@ -1063,10 +1228,10 @@ TEST_F(PlaylistTest, StalePlainReloadCompletionDoesNotClobberInFlightEdit) {
   playlist_.UpdateItemMetadata(0, item, edited_metadata, false);
   ASSERT_EQ(u"EditedArtist"_s, item->OriginalMetadata().artist());
 
-  // The plain reload, started before the edit, now completes with saved=false and its stale, pre-edit generation. It must not clobber the newer edit just because it wasn't itself a save-triggered reload.
+  // The plain reload, started before the edit, now completes with its stale, pre-edit generation. It must not clobber the newer edit just because it wasn't itself a save-triggered reload.
   Song stale_reloaded_metadata = song;
   stale_reloaded_metadata.set_artist(u"ReloadedOriginalArtist"_s);
-  CallReloadItemComplete(idx, item, stale_reloaded_metadata, false, generation_at_reload_start);
+  CallReloadItemComplete(idx, item, stale_reloaded_metadata, generation_at_reload_start);
   EXPECT_EQ(u"EditedArtist"_s, item->OriginalMetadata().artist());
 
 }
@@ -1096,11 +1261,11 @@ TEST_F(PlaylistTest, FailedSaveAndFailedReloadFallsBackToPreEditMetadata) {
   ASSERT_EQ(u"EditedArtist"_s, item->OriginalMetadata().artist());
 
   // The write fails, and since the file doesn't exist, the reload SaveItemComplete() triggers to resync with disk will fail too.
-  TagReaderReplyPtr reply(new TagReaderReply(song.url().toLocalFile()));
-  reply->set_result(TagReaderResult(TagReaderResult::ErrorCode::FileSaveError));
+  TaggerReplyPtr reply(new TaggerReply(song.url().toLocalFile()));
+  reply->set_result(TaggerResult(TaggerResult::ErrorCode::FileSaveError));
 
   CallSaveItemComplete(reply, idx, item, save_generation, pre_edit_metadata);
-  WaitForEditingFinished();
+  ASSERT_TRUE(WaitFor([&item]() { return item->OriginalMetadata().artist() != u"EditedArtist"_s; }));
 
   // With no genuine disk state to fall back on, the pre-edit value is the best available: the optimistic edit must not be left displayed (and persisted) despite never having been written to disk.
   EXPECT_EQ(u"OriginalArtist"_s, item->OriginalMetadata().artist());
@@ -1117,9 +1282,9 @@ TEST_F(PlaylistTest, FailedSaveReloadsActualDiskStateRatherThanStalePreEditChain
   baseline.Init(u"Title"_s, u"RealDiskArtist"_s, u"Album"_s, 123);
   baseline.set_url(QUrl::fromLocalFile(resource.fileName()));
   {
-    TagReaderReplyPtr write_reply = tagreader_client_->WriteFileAsync(resource.fileName(), baseline);
+    TaggerReplyPtr write_reply = tagger_client_->WriteFileAsync(resource.fileName(), baseline);
     QEventLoop loop;
-    QObject::connect(&*write_reply, &TagReaderReply::Finished, &loop, &QEventLoop::quit);
+    QObject::connect(&*write_reply, &TaggerReply::Finished, &loop, &QEventLoop::quit);
     loop.exec();
     ASSERT_TRUE(write_reply->success());
   }
@@ -1143,14 +1308,36 @@ TEST_F(PlaylistTest, FailedSaveReloadsActualDiskStateRatherThanStalePreEditChain
   playlist_.UpdateItemMetadata(0, item, metadata_edit_two, false);
 
   // Edit 2's write fails.
-  TagReaderReplyPtr reply(new TagReaderReply(resource.fileName()));
-  reply->set_result(TagReaderResult(TagReaderResult::ErrorCode::FileSaveError));
+  TaggerReplyPtr reply(new TaggerReply(resource.fileName()));
+  reply->set_result(TaggerResult(TaggerResult::ErrorCode::FileSaveError));
 
   CallSaveItemComplete(reply, idx, item, generation_edit_two, pre_edit_metadata_two);
-  WaitForEditingFinished();
+  ASSERT_TRUE(WaitFor([&item]() { return item->OriginalMetadata().artist() != u"EditTwoArtist"_s; }));
 
   // The item must reflect what is genuinely on disk ("RealDiskArtist"), not edit 1's stale, never-confirmed optimistic value ("EditOneArtist") that pre_edit_metadata_two happened to carry.
   EXPECT_EQ(u"RealDiskArtist"_s, item->OriginalMetadata().artist());
+
+}
+
+// Regression test: the reply was captured by the lambda connected to its finished signal, and the reply owns the connection, so when the read was dropped because the reads were aborted when exiting, the reply, the item and the song were never deleted.
+TEST_F(PlaylistTest, ReloadItemWithAbortedReadDoesNotKeepItem) {
+
+  TemporaryResource resource(u":/audio/strawberry.mp3"_s);
+
+  Song song;
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl::fromLocalFile(resource.fileName()));
+  PlaylistItemPtr item = std::make_shared<SongPlaylistItem>(song, false);
+  playlist_.InsertItems(PlaylistItemPtrList() << item, -1);
+  const long use_count = item.use_count();
+
+  tagger_client_->AbortReads();
+  playlist_.ReloadItems(QList<int>() << 0);
+
+  // The dropped read's reply is deleted with deleteLater().
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  QCoreApplication::processEvents();
+  EXPECT_EQ(use_count, item.use_count());
 
 }
 
@@ -1421,7 +1608,7 @@ TEST_F(PlaylistTest, UndoingASortAlsoRevertsSortState) {
 // The rows used to be removed in ascending order, so every removal shifted the rows after it and the wrong items were removed.
 TEST_F(PlaylistTest, MoveNonContiguousRowsToAnotherPlaylist) {
 
-  Playlist source_playlist(nullptr, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist source_playlist(nullptr, nullptr, nullptr, nullptr, tagger_client_, 2);
   source_playlist.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"One"_s) << MakeMockItemP(u"Two"_s) << MakeMockItemP(u"Three"_s) << MakeMockItemP(u"Four"_s) << MakeMockItemP(u"Five"_s));
   ASSERT_EQ(5, source_playlist.rowCount(QModelIndex()));
 
@@ -1529,7 +1716,7 @@ TEST_F(PlaylistTest, UndoMoveKeepsPersistentIndexesOnSameItems) {
 // Regression test: copying rows to another playlist must insert new items with new UUIDs, not share the source playlist's items, even when the same rows are copied twice.
 TEST_F(PlaylistTest, CopyRowsToAnotherPlaylistInsertsNewItems) {
 
-  Playlist source_playlist(nullptr, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist source_playlist(nullptr, nullptr, nullptr, nullptr, tagger_client_, 2);
   source_playlist.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"One"_s) << MakeMockItemP(u"Two"_s) << MakeMockItemP(u"Three"_s));
   ASSERT_EQ(3, source_playlist.rowCount(QModelIndex()));
 
@@ -2040,7 +2227,7 @@ TEST_F(PlaylistTest, RestoreClearsUndoStack) {
 
   // A file database rather than a MemoryDatabase, since the playlist is restored from another thread, and each thread gets its own connection.
   SharedPtr<Database> database = std::make_shared<Database>(nullptr, nullptr, temp_dir.filePath(u"strawberry.db"_s));
-  SharedPtr<PlaylistBackend> playlist_backend = std::make_shared<PlaylistBackend>(database, tagreader_client_, nullptr);
+  SharedPtr<PlaylistBackend> playlist_backend = std::make_shared<PlaylistBackend>(database, tagger_client_, nullptr);
 
   const int playlist_id = playlist_backend->CreatePlaylist(u"Restored"_s, QString());
   ASSERT_NE(-1, playlist_id);
@@ -2050,7 +2237,7 @@ TEST_F(PlaylistTest, RestoreClearsUndoStack) {
 
   {
     // The restore starts in the constructor, but the restored items are only inserted from the event loop.
-    Playlist playlist(nullptr, nullptr, playlist_backend, nullptr, tagreader_client_, playlist_id);
+    Playlist playlist(nullptr, nullptr, playlist_backend, nullptr, tagger_client_, playlist_id);
     ASSERT_EQ(0, playlist.rowCount(QModelIndex()));
 
     playlist.InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"Added1"_s));
@@ -2082,13 +2269,13 @@ TEST_F(PlaylistTest, SavePendingSavesScheduledChanges) {
   ASSERT_TRUE(temp_dir.isValid());
 
   SharedPtr<Database> database = std::make_shared<Database>(nullptr, nullptr, temp_dir.filePath(u"strawberry.db"_s));
-  SharedPtr<PlaylistBackend> playlist_backend = std::make_shared<PlaylistBackend>(database, tagreader_client_, nullptr);
+  SharedPtr<PlaylistBackend> playlist_backend = std::make_shared<PlaylistBackend>(database, tagger_client_, nullptr);
 
   const int playlist_id = playlist_backend->CreatePlaylist(u"Pending"_s, QString());
   ASSERT_NE(-1, playlist_id);
 
   {
-    Playlist playlist(nullptr, nullptr, playlist_backend, nullptr, tagreader_client_, playlist_id);
+    Playlist playlist(nullptr, nullptr, playlist_backend, nullptr, tagger_client_, playlist_id);
     WaitForRestoreFinished(&playlist);
 
     // Adding the item only starts the save timer.
@@ -2119,7 +2306,7 @@ TEST_F(PlaylistTest, SavePendingWhileRestoringKeepsRestoredItems) {
   ASSERT_TRUE(temp_dir.isValid());
 
   SharedPtr<Database> database = std::make_shared<Database>(nullptr, nullptr, temp_dir.filePath(u"strawberry.db"_s));
-  SharedPtr<PlaylistBackend> playlist_backend = std::make_shared<PlaylistBackend>(database, tagreader_client_, nullptr);
+  SharedPtr<PlaylistBackend> playlist_backend = std::make_shared<PlaylistBackend>(database, tagger_client_, nullptr);
 
   const int playlist_id = playlist_backend->CreatePlaylist(u"Restored"_s, QString());
   ASSERT_NE(-1, playlist_id);
@@ -2129,7 +2316,7 @@ TEST_F(PlaylistTest, SavePendingWhileRestoringKeepsRestoredItems) {
 
   {
     // The restore starts in the constructor, but the restored items are only inserted from the event loop.
-    Playlist playlist(nullptr, nullptr, playlist_backend, nullptr, tagreader_client_, playlist_id);
+    Playlist playlist(nullptr, nullptr, playlist_backend, nullptr, tagger_client_, playlist_id);
     ASSERT_TRUE(playlist.is_restoring());
 
     playlist.InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"Added"_s));
@@ -2237,7 +2424,7 @@ TEST_F(PlaylistTest, QueueDropOnlyAcceptsExistingRowsOfOwnPlaylist) {
   playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"One"_s) << MakeMockItemP(u"Two"_s) << MakeMockItemP(u"Three"_s));
 
   // Rows dragged from another playlist are other songs, so they are not queued.
-  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagger_client_, 2);
   other_playlist.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"A"_s) << MakeMockItemP(u"B"_s) << MakeMockItemP(u"C"_s) << MakeMockItemP(u"D"_s) << MakeMockItemP(u"E"_s));
   {
     ScopedPtr<QMimeData> mimedata(other_playlist.mimeData(QModelIndexList() << other_playlist.index(4, 0)));
@@ -2407,7 +2594,7 @@ TEST_F(PlaylistTest, RemoveItemsNotInQueueKeepsUndoStackWhenNothingRemoved) {
 
 }
 
-// Removing scattered rows is one undo step, the removals of the consecutive rows are merged into one undo command.
+// Removing scattered rows is one undo step, the consecutive rows are removed separately, but in one undo step.
 TEST_F(PlaylistTest, ScatteredRemovalIsOneUndoStep) {
 
   playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"One"_s) << MakeMockItemP(u"Two"_s) << MakeMockItemP(u"Three"_s) << MakeMockItemP(u"Four"_s) << MakeMockItemP(u"Five"_s));
@@ -2418,6 +2605,7 @@ TEST_F(PlaylistTest, ScatteredRemovalIsOneUndoStep) {
   ASSERT_TRUE(CallRemoveRows(rows));
   ASSERT_EQ(2, playlist_.rowCount(QModelIndex()));
   EXPECT_EQ(undo_count + 1, playlist_.undo_stack()->count());
+  EXPECT_EQ(u"remove 3 songs"_s, playlist_.undo_stack()->undoText());
   EXPECT_EQ(0, two_p.row());
 
   playlist_.undo_stack()->undo();
@@ -2428,6 +2616,29 @@ TEST_F(PlaylistTest, ScatteredRemovalIsOneUndoStep) {
   EXPECT_EQ(u"Four"_s, TitleAt(playlist_, 3));
   EXPECT_EQ(u"Five"_s, TitleAt(playlist_, 4));
   EXPECT_EQ(1, two_p.row());
+
+}
+
+// When one of the parts of a scattered removal is too big to undo, the whole removal can't be undone, also not the parts removed after it.
+TEST_F(PlaylistTest, ScatteredRemovalTooBigToUndoClearsUndoStack) {
+
+  PlaylistItemPtrList items;
+  const int count = Playlist::kUndoItemLimit + 10;
+  for (int i = 0; i < count; ++i) {
+    items << MakeMockItemP(QString::number(i));
+  }
+  playlist_.InsertItems(items);
+
+  // The rows at the end are removed first, then the first row.
+  QList<int> rows = QList<int>() << 0;
+  for (int row = 2; row < Playlist::kUndoItemLimit + 3; ++row) rows << row;
+  ASSERT_TRUE(CallRemoveRows(rows));
+  ASSERT_EQ(count - Playlist::kUndoItemLimit - 2, playlist_.rowCount(QModelIndex()));
+  EXPECT_EQ(u"1"_s, TitleAt(playlist_, 0));
+
+  EXPECT_FALSE(playlist_.undo_stack()->canUndo());
+  EXPECT_FALSE(playlist_.undo_stack()->canRedo());
+  EXPECT_EQ(0, playlist_.undo_stack()->count());
 
 }
 
@@ -2651,7 +2862,7 @@ TEST_F(PlaylistTest, DropRowsWithUnknownPlaylistAddressIsIgnored) {
 // The Playlists panel uses this to not drop rows on the playlist they were dragged from, it compared with the playing playlist before, so nothing could be dropped on it.
 TEST_F(PlaylistTest, IsDraggedFromThisPlaylist) {
 
-  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagger_client_, 2);
   other_playlist.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"Other"_s));
   playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"One"_s));
 
@@ -2674,7 +2885,7 @@ TEST_F(PlaylistTest, IsDraggedFromThisPlaylist) {
 // Reading the dragged rows is shared with checking the source playlist, rows dragged from another playlist are still copied.
 TEST_F(PlaylistTest, CopyRowsFromAnotherPlaylistAfterReadingSource) {
 
-  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagger_client_, 2);
   other_playlist.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"One"_s) << MakeMockItemP(u"Two"_s));
   playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"Destination"_s));
 
@@ -2689,10 +2900,22 @@ TEST_F(PlaylistTest, CopyRowsFromAnotherPlaylistAfterReadingSource) {
 
 }
 
+// Regression test: smart playlists have no URLs, so the view rejected them before the playlist got the drop, since the playlist didn't accept their format.
+TEST_F(PlaylistTest, SmartPlaylistDropIsAccepted) {
+
+  // The smart playlists model only sets the smart playlist format.
+  PlaylistGeneratorMimeData mimedata{PlaylistGeneratorPtr()};
+  mimedata.setData(QLatin1String(PlaylistGeneratorMimeData::kMimeType), QByteArray("0"));
+  ASSERT_FALSE(mimedata.hasUrls());
+
+  EXPECT_TRUE(playlist_.canDropMimeData(&mimedata, Qt::CopyAction, -1, 0, QModelIndex()));
+
+}
+
 // Regression test: playlist rows without the process ID were taken as dragged in this process, the pointer to the source playlist could be from another instance, and was used.
 TEST_F(PlaylistTest, DropOfRowsWithoutProcessIdIsRejected) {
 
-  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagger_client_, 2);
   other_playlist.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"A"_s));
   playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"One"_s));
 
@@ -2734,7 +2957,7 @@ QStringList PlaylistTitles(const Playlist &playlist) {
 // Regression test: the dragged rows were the rows from when the drag started, a dynamic playlist removes the oldest history row when the track changes, so the song after the dragged song was copied.
 TEST_F(PlaylistTest, DropAfterRowsChangedCopiesDraggedSong) {
 
-  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagger_client_, 2);
   other_playlist.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"A"_s) << MakeMockItemP(u"B"_s) << MakeMockItemP(u"C"_s));
 
   ScopedPtr<QMimeData> mimedata(other_playlist.mimeData(QModelIndexList() << other_playlist.index(1, 0)));
@@ -2749,7 +2972,7 @@ TEST_F(PlaylistTest, DropAfterRowsChangedCopiesDraggedSong) {
 // Moving to another playlist after the rows changed moves the dragged song, and removes it from the source playlist, not the song after it.
 TEST_F(PlaylistTest, MoveToAnotherPlaylistAfterRowsChanged) {
 
-  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagger_client_, 2);
   other_playlist.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"A"_s) << MakeMockItemP(u"B"_s) << MakeMockItemP(u"C"_s) << MakeMockItemP(u"D"_s));
 
   ScopedPtr<QMimeData> mimedata(other_playlist.mimeData(QModelIndexList() << other_playlist.index(1, 0)));
@@ -2779,7 +3002,7 @@ TEST_F(PlaylistTest, MoveWithinPlaylistAfterRowsChanged) {
 // Regression test: a dragged row which was removed during the drag was still used, which accessed a row past the end of the playlist.
 TEST_F(PlaylistTest, DropOfRowRemovedDuringDragIsSkipped) {
 
-  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagreader_client_, 2);
+  Playlist other_playlist(nullptr, nullptr, nullptr, nullptr, tagger_client_, 2);
   other_playlist.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"A"_s) << MakeMockItemP(u"B"_s) << MakeMockItemP(u"C"_s));
 
   ScopedPtr<QMimeData> mimedata(other_playlist.mimeData(QModelIndexList() << other_playlist.index(0, 0) << other_playlist.index(2, 0)));
@@ -2799,7 +3022,7 @@ TEST_F(PlaylistTest, DropOfRowRemovedDuringDragIsSkipped) {
 // Rows dragged from a playlist which was closed during the drag are not dropped.
 TEST_F(PlaylistTest, DropAfterSourcePlaylistClosed) {
 
-  ScopedPtr<Playlist> other_playlist(new Playlist(nullptr, nullptr, nullptr, nullptr, tagreader_client_, 2));
+  ScopedPtr<Playlist> other_playlist(new Playlist(nullptr, nullptr, nullptr, nullptr, tagger_client_, 2));
   other_playlist->InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"A"_s));
 
   ScopedPtr<QMimeData> mimedata(other_playlist->mimeData(QModelIndexList() << other_playlist->index(0, 0)));
@@ -2929,6 +3152,319 @@ TEST_F(PlaylistTest, QueueDropOfRowsFromAnotherInstanceIsIgnored) {
   EXPECT_FALSE(queue->dropMimeData(&other_instance_mimedata, Qt::MoveAction, 0, 0, QModelIndex()));
 
   EXPECT_EQ(QList<int>() << 0, QueueSourceRows(queue));
+
+}
+
+// Regression test: rows were removed one by one inside a layout change, rows which don't exist made the rows next to them be skipped, and duplicate rows removed another row.
+TEST_F(PlaylistTest, QueueRemove) {
+
+  playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"0"_s) << MakeMockItemP(u"1"_s) << MakeMockItemP(u"2"_s) << MakeMockItemP(u"3"_s) << MakeMockItemP(u"4"_s));
+
+  Queue *queue = playlist_.queue();
+  const auto queued_source_rows = [queue]() {
+    QList<int> rows;
+    for (int i = 0; i < queue->rowCount(QModelIndex()); ++i) {
+      rows << queue->mapToSource(queue->index(i, 0)).row();
+    }
+    return rows;
+  };
+  const auto reset_queue = [this, queue]() {
+    queue->Clear();
+    QModelIndexList source_indexes;
+    for (int i = 0; i < playlist_.rowCount(QModelIndex()); ++i) {
+      source_indexes << playlist_.index(i, 0);
+    }
+    queue->ToggleTracks(source_indexes);
+  };
+
+  struct Removal {
+    const char *description;
+    QList<int> rows;
+    QList<int> remaining_rows;
+    // Rows next to each other are removed together.
+    qsizetype removals;
+  };
+  const QList<Removal> removals = {
+    {"Rows not in order", {3, 0, 1}, {2, 4}, 2},
+    {"Duplicate rows", {1, 1, 3}, {0, 2, 4}, 2},
+    {"A row after the last row", {5, 4}, {0, 1, 2, 3}, 1},
+    {"A row before the first row", {0, -1}, {1, 2, 3, 4}, 1},
+    {"Only rows which don't exist", {-1, 5}, {0, 1, 2, 3, 4}, 0},
+  };
+  for (const Removal &removal : removals) {
+    SCOPED_TRACE(removal.description);
+    reset_queue();
+    ASSERT_EQ(QList<int>() << 0 << 1 << 2 << 3 << 4, queued_source_rows());
+    QSignalSpy spy_layout_changed(queue, &Queue::layoutChanged);
+    QSignalSpy spy_rows_removed(queue, &Queue::rowsRemoved);
+    QList<int> rows = removal.rows;
+    queue->Remove(rows);
+    EXPECT_EQ(removal.remaining_rows, queued_source_rows());
+    EXPECT_EQ(0, spy_layout_changed.count());
+    EXPECT_EQ(removal.removals, spy_rows_removed.count());
+    // Each removal signal is for rows which were removed.
+    qsizetype removed_rows = 0;
+    for (const QList<QVariant> &arguments : std::as_const(spy_rows_removed)) {
+      EXPECT_LE(arguments.at(1).toInt(), arguments.at(2).toInt());
+      removed_rows += arguments.at(2).toInt() - arguments.at(1).toInt() + 1;
+    }
+    EXPECT_EQ(5 - removal.remaining_rows.count(), removed_rows);
+  }
+
+}
+
+// Writes the tags to the file, and returns the song read from the file.
+Song WriteAndReadFile(const SharedPtr<TaggerClient> &tagger_client, const QString &filename, const Song &song) {
+  if (!tagger_client->WriteFileBlocking(filename, song).success()) return Song();
+  Song file_song;
+  if (!tagger_client->ReadFileBlocking(filename, file_song).success()) return Song();
+  return file_song;
+}
+
+// Regression test: editing a value in the playlist wrote all tags of the song in the playlist to the file, so tags changed in the file since the song was added, like in the tag editor, were written back with the old values.
+// The file is read first now, and only the edited value is written.
+TEST_F(PlaylistTest, EditWritesOnlyEditedValue) {
+
+  TemporaryResource resource(u":/audio/strawberry.mp3"_s);
+  Song song;
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl::fromLocalFile(resource.fileName()));
+  const Song playlist_song = WriteAndReadFile(tagger_client_, resource.fileName(), song);
+  ASSERT_EQ(u"Album"_s, playlist_song.album());
+
+  PlaylistItemPtr item = std::make_shared<SongPlaylistItem>(playlist_song, false);
+  playlist_.InsertItems(PlaylistItemPtrList() << item, -1);
+
+  // The album is changed in the file after the song was added to the playlist.
+  Song changed_song = playlist_song;
+  changed_song.set_album(u"Changed album"_s);
+  ASSERT_EQ(u"Changed album"_s, WriteAndReadFile(tagger_client_, resource.fileName(), changed_song).album());
+
+  ASSERT_TRUE(playlist_.setData(playlist_.index(0, static_cast<int>(Playlist::Column::Artist)), u"Edited artist"_s, Qt::EditRole));
+  // The song is read from the file when the edit was written.
+  ASSERT_TRUE(WaitFor([&item]() { return item->OriginalMetadata().album() == u"Changed album"_s; }));
+
+  Song file_song;
+  ASSERT_TRUE(tagger_client_->ReadFileBlocking(resource.fileName(), file_song).success());
+  EXPECT_EQ(u"Edited artist"_s, file_song.artist());
+  EXPECT_EQ(u"Changed album"_s, file_song.album());
+  EXPECT_EQ(u"Edited artist"_s, item->OriginalMetadata().artist());
+
+  // The artist is changed in the file again, a later edit doesn't write the written edit again.
+  Song changed_again_song = file_song;
+  changed_again_song.set_artist(u"Changed artist"_s);
+  ASSERT_EQ(u"Changed artist"_s, WriteAndReadFile(tagger_client_, resource.fileName(), changed_again_song).artist());
+  ASSERT_TRUE(playlist_.setData(playlist_.index(0, static_cast<int>(Playlist::Column::Title)), u"Edited title"_s, Qt::EditRole));
+  ASSERT_TRUE(WaitFor([&item]() { return item->OriginalMetadata().artist() == u"Changed artist"_s; }));
+  ASSERT_TRUE(tagger_client_->ReadFileBlocking(resource.fileName(), file_song).success());
+  EXPECT_EQ(u"Changed artist"_s, file_song.artist());
+  EXPECT_EQ(u"Edited title"_s, file_song.title());
+
+}
+
+// The same when setting a value from elsewhere, like when renumbering the tracks, without finishing an edit in the playlist.
+TEST_F(PlaylistTest, SaveColumnValueWritesOnlyValue) {
+
+  TemporaryResource resource(u":/audio/strawberry.mp3"_s);
+  Song song;
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl::fromLocalFile(resource.fileName()));
+  song.set_track(1);
+  const Song playlist_song = WriteAndReadFile(tagger_client_, resource.fileName(), song);
+  ASSERT_EQ(1, playlist_song.track());
+
+  PlaylistItemPtr item = std::make_shared<SongPlaylistItem>(playlist_song, false);
+  playlist_.InsertItems(PlaylistItemPtrList() << item, -1);
+
+  Song changed_song = playlist_song;
+  changed_song.set_title(u"Changed title"_s);
+  ASSERT_EQ(u"Changed title"_s, WriteAndReadFile(tagger_client_, resource.fileName(), changed_song).title());
+
+  QSignalSpy spy_editing_finished(&playlist_, &Playlist::EditingFinished);
+  ASSERT_TRUE(playlist_.SaveColumnValue(playlist_.index(0, 0), Playlist::Column::Track, 7));
+  EXPECT_EQ(7, item->OriginalMetadata().track());
+  ASSERT_TRUE(WaitFor([&item]() { return item->OriginalMetadata().title() == u"Changed title"_s; }));
+
+  Song file_song;
+  ASSERT_TRUE(tagger_client_->ReadFileBlocking(resource.fileName(), file_song).success());
+  EXPECT_EQ(7, file_song.track());
+  EXPECT_EQ(u"Changed title"_s, file_song.title());
+  // Setting all selected songs to the edited value is done when an edit is finished, so it's not finished for these.
+  EXPECT_EQ(0, spy_editing_finished.count());
+
+}
+
+// Regression test: an edit was also finished after the song was read from the file again, then the selected songs were set to the value shown for the edited song, which is the artist when the album artist was removed.
+// The edit is finished once now, with the value which was entered.
+TEST_F(PlaylistTest, EditFinishedOnceWithEnteredValue) {
+
+  TemporaryResource resource(u":/audio/strawberry.mp3"_s);
+  Song song;
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl::fromLocalFile(resource.fileName()));
+  song.set_albumartist(u"Album artist"_s);
+  const Song playlist_song = WriteAndReadFile(tagger_client_, resource.fileName(), song);
+  ASSERT_EQ(u"Album artist"_s, playlist_song.albumartist());
+
+  PlaylistItemPtr item = std::make_shared<SongPlaylistItem>(playlist_song, false);
+  playlist_.InsertItems(PlaylistItemPtrList() << item, -1);
+
+  // The title is changed in the file, so it's known when the song was read from the file again.
+  Song changed_song = playlist_song;
+  changed_song.set_title(u"Changed title"_s);
+  ASSERT_EQ(u"Changed title"_s, WriteAndReadFile(tagger_client_, resource.fileName(), changed_song).title());
+
+  const QModelIndex idx = playlist_.index(0, static_cast<int>(Playlist::Column::AlbumArtist));
+  QSignalSpy spy_editing_finished(&playlist_, &Playlist::EditingFinished);
+  ASSERT_TRUE(playlist_.setData(idx, QString(), Qt::EditRole));
+  ASSERT_TRUE(WaitFor([&item]() { return item->OriginalMetadata().title() == u"Changed title"_s; }));
+
+  // The artist is shown, but it's not the value of the edit.
+  EXPECT_EQ(u"Artist"_s, idx.data().toString());
+  ASSERT_EQ(1, spy_editing_finished.count());
+  EXPECT_EQ(idx, spy_editing_finished.at(0).at(1).toModelIndex());
+  EXPECT_EQ(QString(), spy_editing_finished.at(0).at(2).toString());
+
+  Song file_song;
+  ASSERT_TRUE(tagger_client_->ReadFileBlocking(resource.fileName(), file_song).success());
+  EXPECT_EQ(QString(), file_song.albumartist());
+
+}
+
+// A comment is shown on one line, but the value of the editor has the line breaks, so an unchanged comment is not an edit, and replacing the line breaks is.
+TEST_F(PlaylistTest, EditCommentWithLineBreaks) {
+
+  Song song(Song::Source::Stream);
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl(u"http://example.com/stream"_s));
+  song.set_comment(u"First line\nSecond line"_s);
+  PlaylistItemPtr item = PlaylistItem::NewFromSong(song);
+  playlist_.InsertItems(PlaylistItemPtrList() << item, -1);
+
+  const QModelIndex idx = playlist_.index(0, static_cast<int>(Playlist::Column::Comment));
+  ASSERT_EQ(u"First line Second line"_s, idx.data().toString());
+  ASSERT_EQ(u"First line\nSecond line"_s, idx.data(Qt::EditRole).toString());
+
+  QSignalSpy spy_editing_finished(&playlist_, &Playlist::EditingFinished);
+  EXPECT_FALSE(playlist_.setData(idx, idx.data(Qt::EditRole), Qt::EditRole));
+  EXPECT_EQ(0, spy_editing_finished.count());
+  EXPECT_TRUE(playlist_.setData(idx, idx.data(), Qt::EditRole));
+  EXPECT_EQ(1, spy_editing_finished.count());
+  EXPECT_EQ(u"First line Second line"_s, item->OriginalMetadata().comment());
+
+}
+
+// Two edits right after each other, the file is read for the second edit before the first edit is written, the second write includes the first edit too.
+TEST_F(PlaylistTest, EditsRightAfterEachOtherAreBothWritten) {
+
+  TemporaryResource resource(u":/audio/strawberry.mp3"_s);
+  Song song;
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl::fromLocalFile(resource.fileName()));
+  const Song playlist_song = WriteAndReadFile(tagger_client_, resource.fileName(), song);
+  ASSERT_TRUE(playlist_song.is_valid());
+
+  PlaylistItemPtr item = std::make_shared<SongPlaylistItem>(playlist_song, false);
+  playlist_.InsertItems(PlaylistItemPtrList() << item, -1);
+
+  ASSERT_TRUE(playlist_.setData(playlist_.index(0, static_cast<int>(Playlist::Column::Artist)), u"Edited artist"_s, Qt::EditRole));
+  ASSERT_TRUE(playlist_.setData(playlist_.index(0, static_cast<int>(Playlist::Column::Title)), u"Edited title"_s, Qt::EditRole));
+
+  // The edits are written, and the song is read from the file again.
+  ASSERT_TRUE(WaitFor([this, &resource]() {
+    Song file_song;
+    return tagger_client_->ReadFileBlocking(resource.fileName(), file_song).success() && file_song.title() == u"Edited title"_s;
+  }));
+  QTest::qWait(200);
+
+  Song file_song;
+  ASSERT_TRUE(tagger_client_->ReadFileBlocking(resource.fileName(), file_song).success());
+  EXPECT_EQ(u"Edited artist"_s, file_song.artist());
+  EXPECT_EQ(u"Edited title"_s, file_song.title());
+  EXPECT_EQ(u"Edited artist"_s, item->OriginalMetadata().artist());
+  EXPECT_EQ(u"Edited title"_s, item->OriginalMetadata().title());
+
+}
+
+// Regression test: the file was read with the song of the playlist as the starting point, and the tag reader only sets the optional values which have a tag, so a tag removed from the file since was written back.
+TEST_F(PlaylistTest, EditKeepsTagRemovedFromFile) {
+
+  TemporaryResource resource(u":/audio/strawberry.mp3"_s);
+  Song song;
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl::fromLocalFile(resource.fileName()));
+  song.set_composer(u"Composer"_s);
+  const Song playlist_song = WriteAndReadFile(tagger_client_, resource.fileName(), song);
+  ASSERT_EQ(u"Composer"_s, playlist_song.composer());
+
+  PlaylistItemPtr item = std::make_shared<SongPlaylistItem>(playlist_song, false);
+  playlist_.InsertItems(PlaylistItemPtrList() << item, -1);
+
+  // The composer is removed from the file after the song was added to the playlist.
+  Song changed_song = playlist_song;
+  changed_song.set_composer(QString());
+  ASSERT_TRUE(WriteAndReadFile(tagger_client_, resource.fileName(), changed_song).composer().isEmpty());
+
+  ASSERT_TRUE(playlist_.setData(playlist_.index(0, static_cast<int>(Playlist::Column::Artist)), u"Edited artist"_s, Qt::EditRole));
+  ASSERT_TRUE(WaitFor([this, &resource]() {
+    Song file_song;
+    return tagger_client_->ReadFileBlocking(resource.fileName(), file_song).success() && file_song.artist() == u"Edited artist"_s;
+  }));
+
+  Song file_song;
+  ASSERT_TRUE(tagger_client_->ReadFileBlocking(resource.fileName(), file_song).success());
+  EXPECT_EQ(u"Edited artist"_s, file_song.artist());
+  EXPECT_TRUE(file_song.composer().isEmpty());
+
+}
+
+// Regression test: when exiting, the tag reader stops reading files, and the file was read before the edited value was written, so an edit made then was not written.
+TEST_F(PlaylistTest, EditWrittenWhenExiting) {
+
+  TemporaryResource resource(u":/audio/strawberry.mp3"_s);
+  Song song;
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl::fromLocalFile(resource.fileName()));
+  const Song playlist_song = WriteAndReadFile(tagger_client_, resource.fileName(), song);
+  ASSERT_TRUE(playlist_song.is_valid());
+
+  PlaylistItemPtr item = std::make_shared<SongPlaylistItem>(playlist_song, false);
+  playlist_.InsertItems(PlaylistItemPtrList() << item, -1);
+
+  tagger_client_->AbortReads();
+  ASSERT_TRUE(playlist_.setData(playlist_.index(0, static_cast<int>(Playlist::Column::Artist)), u"Edited artist"_s, Qt::EditRole));
+
+  EXPECT_TRUE(WaitFor([this, &resource]() {
+    Song file_song;
+    return tagger_client_->ReadFileBlocking(resource.fileName(), file_song).success() && file_song.artist() == u"Edited artist"_s;
+  }));
+
+}
+
+// Regression test: a failed write was not reported when a newer edit was made before it completed, each write only has the value of its own edit now, so the failed edit was lost without an error.
+TEST_F(PlaylistTest, FailedSaveReportedWhenNewerEditWasMade) {
+
+  Song song;
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl::fromLocalFile(u"/tmp/does-not-need-to-exist.mp3"_s));
+  PlaylistItemPtr item = std::make_shared<SongPlaylistItem>(song, false);
+  playlist_.InsertItems(PlaylistItemPtrList() << item, -1);
+  const QPersistentModelIndex idx(playlist_.index(0, static_cast<int>(Playlist::Column::Artist)));
+
+  const quint64 generation_edit_one = item->BumpSaveGeneration();
+  Song metadata_edit_two = item->OriginalMetadata();
+  metadata_edit_two.set_title(u"Edited title"_s);
+  item->BumpSaveGeneration();
+  playlist_.UpdateItemMetadata(0, item, metadata_edit_two, false);
+
+  QSignalSpy spy_error(&playlist_, &Playlist::Error);
+  TaggerReplyPtr reply(new TaggerReply(song.url().toLocalFile()));
+  reply->set_result(TaggerResult(TaggerResult::ErrorCode::FileSaveError));
+  CallSaveItemComplete(reply, idx, item, generation_edit_one, song);
+
+  EXPECT_EQ(1, spy_error.count());
+  // The newer edit reconciles the song.
+  EXPECT_EQ(u"Edited title"_s, item->OriginalMetadata().title());
 
 }
 

@@ -82,6 +82,9 @@ class AlbumCoverSearcher : public QDialog {
 
   AlbumCoverImageResult Exec(const QString &artist, const QString &album);
 
+ public Q_SLOTS:
+  void done(const int r) override;
+
  protected:
   void keyPressEvent(QKeyEvent *e) override;
 
@@ -93,6 +96,10 @@ class AlbumCoverSearcher : public QDialog {
   void CoverDoubleClicked(const QModelIndex &idx);
 
  private:
+  void AbortSearch();
+  // Cancels loading the images of the results.
+  void CancelCoverLoadingTasks();
+
   Ui_AlbumCoverSearcher *ui_;
 
   const SharedPtr<AlbumCoverLoader> albumcover_loader_;
@@ -103,6 +110,8 @@ class AlbumCoverSearcher : public QDialog {
 
   quint64 id_;
   QMap<quint64, QStandardItem*> cover_loading_tasks_;
+  // The cover chosen when the dialog was accepted.
+  AlbumCoverImageResult accepted_result_;
 };
 
 #endif  // ALBUMCOVERSEARCHER_H

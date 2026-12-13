@@ -25,6 +25,7 @@
 #include <windows.h>
 
 #include <QObject>
+#include <QMutex>
 #include <QString>
 #include <QUrl>
 #include <QImage>
@@ -41,6 +42,8 @@ class AlbumCoverLoaderResult;
 class WinSystemMediaTransportControls : public QObject {
   Q_OBJECT
 
+  friend class WinSystemMediaTransportControlsTest;
+
  public:
   explicit WinSystemMediaTransportControls(SharedPtr<Player> player, QObject *parent = nullptr);
   ~WinSystemMediaTransportControls() override;
@@ -51,6 +54,7 @@ class WinSystemMediaTransportControls : public QObject {
   void EngineStateChanged(EngineBase::State state);
   void CurrentSongChanged(const Song &song);
   void AlbumCoverLoaded(const Song &song, const AlbumCoverLoaderResult &result);
+  void Seeked(const qint64 microseconds);
 
  private Q_SLOTS:
   void HandleButtonPressed(const int button);
@@ -59,7 +63,9 @@ class WinSystemMediaTransportControls : public QObject {
   void UpdatePlaybackStatus(EngineBase::State state);
   void UpdateMetadata(const Song &song);
   void UpdateTimeline();
+  void SetTimelinePosition(const qint64 position_nanosec);
   void SetThumbnail(const QImage &image);
+  void SetThumbnailFromStream(const quint64 thumbnail_id, void *stream);
   void ClearThumbnail();
 
   SharedPtr<Player> player_;
@@ -75,6 +81,17 @@ class WinSystemMediaTransportControls : public QObject {
   QUrl current_song_url_;
   qint64 current_duration_nanosec_;
   QTimer *timeline_timer_;
+  // Increased for each new thumbnail, so a thumbnail which finishes storing after a newer one was set or cleared is ignored.
+  quint64 thumbnail_id_;
+
+  // Shared with the button handler and the thumbnail store completion handlers, which run on other threads.
+  // The destructor closes it, a handler only queues a call to this object while it holds the mutex and it's open, so this object isn't destroyed while it's queued.
+  struct HandlerGate {
+    QMutex mutex;
+    bool open = true;
+  };
+  SharedPtr<HandlerGate> handler_gate_;
+  void *thumbnail_store_operation_;  // __FIAsyncOperation_1_UINT32_t*, kept until the next thumbnail
 };
 
 #endif  // WINSYSTEMMEDIATRANSPORTCONTROLS_H

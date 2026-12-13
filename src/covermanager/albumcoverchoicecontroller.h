@@ -24,6 +24,9 @@
 
 #include "config.h"
 
+#include <optional>
+#include <utility>
+
 #include <QtGlobal>
 #include <QObject>
 #include <QWidget>
@@ -34,16 +37,18 @@
 #include <QHash>
 #include <QByteArray>
 #include <QString>
+#include <QStringList>
 #include <QUrl>
 #include <QImage>
 #include <QMutex>
 
 #include "core/song.h"
-#include "tagreader/tagreaderclient.h"
+#include "tagger/taggerclient.h"
 #include "utilities/coveroptions.h"
 #include "utilities/imageutils.h"
 #include "albumcoverloaderoptions.h"
 #include "albumcoverimageresult.h"
+#include "confirmedcoverfiles.h"
 
 class QFileDialog;
 class QAction;
@@ -81,7 +86,7 @@ class AlbumCoverChoiceController : public QWidget {
   };
 
   void Init(const SharedPtr<NetworkAccessManager> network,
-            const SharedPtr<TagReaderClient> tagreader_client,
+            const SharedPtr<TaggerClient> tagger_client,
             const SharedPtr<CollectionBackend> collection_backend,
             const SharedPtr<AlbumCoverLoader> albumcover_loader,
             const SharedPtr<CurrentAlbumCoverLoader> current_albumcover_loader,
@@ -125,30 +130,56 @@ class AlbumCoverChoiceController : public QWidget {
 
   // Lets the user choose a cover from disk. If no cover will be chosen or the chosen cover will not be a proper image, this returns an empty string.
   // Otherwise, the path to the chosen cover will be returned.
-  AlbumCoverImageResult LoadImageFromFile(Song *song);
-  QUrl LoadCoverFromFile(Song *song);
+  AlbumCoverImageResult LoadImageFromFile(Song &song);
+  QUrl LoadCoverFromFile(Song &song);
 
   // Shows a dialog that allows user to save the given image on disk.
   // The image is supposed to be the cover of the given song's album.
   void SaveCoverToFileManual(const Song &song, const AlbumCoverImageResult &result);
 
+  // Saves the cover to the file chosen in the file dialog, which asked before overwriting it.
+  // Without a file extension, ".jpg" is added, and the user is asked before overwriting that file, since the file dialog didn't ask about it.
+  // With a file extension of an image format which can't be written, the cover is saved as JPEG to the chosen file, so a file the user wasn't asked about isn't overwritten.
+  // Returns false when the cover wasn't saved.
+  bool SaveCoverToChosenFile(const QString &filename, const AlbumCoverImageResult &result);
+
   // Downloads the cover from an URL given by user.
   // This returns the downloaded image or null image if something went wrong for example when user cancelled the dialog.
-  void LoadCoverFromURL(Song *song);
+  void LoadCoverFromURL(Song &song);
   AlbumCoverImageResult LoadImageFromURL();
 
   // Lets the user choose a cover among all that have been found on last.fm.
   // Returns the chosen cover or null cover if user didn't choose anything.
-  void SearchForCover(Song *song);
-  AlbumCoverImageResult SearchForImage(Song *song);
+  void SearchForCover(Song &song);
+  AlbumCoverImageResult SearchForImage(Song &song);
 
-  void UnsetCover(Song *song);
+  void UnsetCover(Song &song);
 
   // Clears any album cover art associated with the song.
-  void ClearCover(Song *song);
+  void ClearCover(Song &song);
 
   // Physically deletes associated album covers from disk.
-  bool DeleteCover(Song *song, const bool unset = false);
+  // The cover files outside the album cover cache directory are only deleted when they are in the confirmed files from ConfirmDeleteCover(), and unchanged since.
+  // When a cover file changed, nothing of the cover is deleted, and false is returned.
+  bool DeleteCover(Song &song, const bool unset = false, const ConfirmedCoverFiles &confirmed_files = ConfirmedCoverFiles());
+
+  // Returns the cover files which DeleteCover() deletes for the songs outside the album cover cache directory, like the album directory, since these can be the user's own images.
+  static QStringList CoverFilesOutsideCache(const SongList &songs);
+
+  // Asks the user to confirm deleting the cover files of the songs outside the album cover cache directory.
+  // Returns the files the user confirmed deleting, which can be none, or nothing when the user canceled.
+  std::optional<ConfirmedCoverFiles> ConfirmDeleteCover(const SongList &songs);
+
+  // Returns true when all of the cover files of the songs can be deleted, shows an error when a cover file changed since the user confirmed deleting it.
+  // Songs can share a cover file, so the covers of all songs are checked before deleting any of them, then none of them are deleted when one of the files changed.
+  bool CanDeleteCovers(const SongList &songs, const ConfirmedCoverFiles &confirmed_files);
+
+  // The same for songs with the cover files the user confirmed deleting for each of them, like the songs of the tag editor, where the cover of each song can be deleted separately.
+  // Each cover file is only read once, also when many songs share it.
+  bool CanDeleteCovers(const QList<std::pair<Song, ConfirmedCoverFiles>> &songs);
+
+  // Returns true when the cover file is in the album cover cache directory, or the user confirmed deleting it and it's unchanged since.
+  static bool CanDeleteCoverFile(const Song::Source source, const QString &filename, const ConfirmedCoverFiles &confirmed_files);
 
   // Shows the cover of given song in it's original size.
   void ShowCover(const Song &song, const QImage &image = QImage());
@@ -158,22 +189,22 @@ class AlbumCoverChoiceController : public QWidget {
   quint64 SearchCoverAutomatically(const Song &song);
 
   // Saves the chosen cover as manual cover path of this song in collection.
-  void SaveArtEmbeddedToSong(Song *song, const bool art_embedded, const QList<QUrl> &urls = QList<QUrl>());
-  void SaveArtAutomaticToSong(Song *song, const QUrl &art_automatic);
+  void SaveArtEmbeddedToSong(Song &song, const bool art_embedded, const QList<QUrl> &urls = QList<QUrl>());
+  void SaveArtAutomaticToSong(Song &song, const QUrl &art_automatic);
   // The cover is also embedded in the music files when the user chose it and the "save_embed_also" covers setting is enabled.
-  void SaveArtManualToSong(Song *song, const QUrl &art_manual, const SaveCoverOrigin origin);
-  void ClearAlbumCoverForSong(Song *song);
-  void UnsetAlbumCoverForSong(Song *song);
+  void SaveArtManualToSong(Song &song, const QUrl &art_manual, const SaveCoverOrigin origin);
+  void ClearAlbumCoverForSong(Song &song);
+  void UnsetAlbumCoverForSong(Song &song);
 
   // Saves the cover that the user picked through a drag and drop operation.
-  void SaveCover(Song *song, const QDropEvent *e);
+  void SaveCover(Song &song, const QDropEvent *e);
 
   // Saves the given image in album directory or cache as a cover for 'album artist' - 'album', or embeds it when covers are saved as embedded covers. The method returns path of the image.
   // A cover found by the automatic cover search is never embedded, it is saved to the cache or album directory also when covers are saved as embedded covers.
-  QUrl SaveCoverAutomatic(Song *song, const AlbumCoverImageResult &result, const SaveCoverOrigin origin);
+  QUrl SaveCoverAutomatic(Song &song, const AlbumCoverImageResult &result, const SaveCoverOrigin origin);
 
-  QUrl SaveCoverToFileAutomatic(const Song *song, const AlbumCoverImageResult &result, const bool force_overwrite = false);
-  QUrl SaveCoverToFileAutomatic(const Song::Source source, const QString &artist, const QString &album, const QString &album_id, const QString &album_dir, const AlbumCoverImageResult &result, const bool force_overwrite = false);
+  QUrl SaveCoverToFileAutomatic(const Song &song, const AlbumCoverImageResult &result, const bool force_overwrite = false, const CoverOptions *options = nullptr);
+  QUrl SaveCoverToFileAutomatic(const Song::Source source, const QString &artist, const QString &album, const QString &album_id, const QString &album_dir, const AlbumCoverImageResult &result, const bool force_overwrite = false, const CoverOptions *options = nullptr);
 
   void SaveCoverEmbeddedToCollectionSongs(const Song &song, const AlbumCoverImageResult &result);
   void SaveCoverEmbeddedToCollectionSongs(const Song &song, const QString &cover_filename, const QByteArray &image_data = QByteArray(), const QString &mime_type = QString());
@@ -187,7 +218,7 @@ class AlbumCoverChoiceController : public QWidget {
 
  private Q_SLOTS:
   void AlbumCoverFetched(const quint64 id, const AlbumCoverImageResult &result, const CoverSearchStatistics &statistics);
-  void SaveEmbeddedCoverFinished(TagReaderReplyPtr reply, Song song, const bool art_embedded);
+  void SaveEmbeddedCoverFinished(TaggerReplyPtr reply, Song song, const bool art_embedded);
 
  Q_SIGNALS:
   void Error(const QString &error);
@@ -199,10 +230,12 @@ class AlbumCoverChoiceController : public QWidget {
   void LoadCurrentAlbumCover(const Song &song);
 
   static bool IsKnownImageExtension(const QString &suffix);
+  static bool IsInCoverCache(const Song::Source source, const QString &filename);
+  bool DeleteCoverFile(const Song::Source source, const QUrl &url, const ConfirmedCoverFiles &confirmed_files);
 
   SharedPtr<CurrentAlbumCoverLoader> current_albumcover_loader_;
   SharedPtr<NetworkAccessManager> network_;
-  SharedPtr<TagReaderClient> tagreader_client_;
+  SharedPtr<TaggerClient> tagger_client_;
   SharedPtr<CollectionBackend> collection_backend_;
   SharedPtr<StreamingServices> streaming_services_;
 
@@ -224,7 +257,8 @@ class AlbumCoverChoiceController : public QWidget {
   QAction *show_cover_;
   QAction *search_cover_auto_;
 
-  QMap<quint64, Song> cover_fetching_tasks_;
+  // The songs of each automatic cover search, a search for an album which is already searched for is not started again, the song is added to that search.
+  QMap<quint64, SongList> cover_fetching_tasks_;
   QList<Song> cover_save_tasks_;
   QHash<Song, bool> cover_save_results_;
   QMutex mutex_cover_save_tasks_;

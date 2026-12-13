@@ -75,6 +75,21 @@ QString StandardPaths::WritableLocation(const StandardLocation type) {
     default:
       break;
   }
+#else
+  // The test runner supplies isolated cache and data roots, including on platforms without XDG paths.
+  if (QStandardPaths::isTestModeEnabled()) {
+    const bool cache = type == StandardLocation::CacheLocation || type == StandardLocation::GenericCacheLocation;
+    const bool data = type == StandardLocation::AppDataLocation || type == StandardLocation::AppLocalDataLocation || type == StandardLocation::GenericDataLocation;
+    if (cache || data) {
+      QString path = qEnvironmentVariable(cache ? "XDG_CACHE_HOME" : "XDG_DATA_HOME");
+      if (QDir::isAbsolutePath(path)) {
+        if (type != StandardLocation::GenericCacheLocation && type != StandardLocation::GenericDataLocation) {
+          AppendOrganizationAndApplication(path);
+        }
+        return path;
+      }
+    }
+  }
 #endif
 
   return QStandardPaths::writableLocation(type);

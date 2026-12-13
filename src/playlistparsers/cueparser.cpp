@@ -19,6 +19,8 @@
  *
  */
 
+#include <algorithm>
+
 #include <QtGlobal>
 #include <QObject>
 #include <QIODevice>
@@ -38,6 +40,7 @@
 #include "core/logging.h"
 #include "utilities/textencodingutils.h"
 #include "utilities/urlpolicy.h"
+#include "utilities/strutils.h"
 #include "constants/playlistsettings.h"
 #include "parserbase.h"
 #include "cueparser.h"
@@ -63,10 +66,16 @@ constexpr char kRem[] = "rem";
 constexpr char kGenre[] = "genre";
 constexpr char kDate[] = "date";
 constexpr char kDisc[] = "discnumber";
+
+// The tracks of a data file are ignored.
+bool IsDataFile(const QString &file_type) {
+  return file_type.compare("BINARY"_L1, Qt::CaseInsensitive) == 0 || file_type.compare("MOTOROLA"_L1, Qt::CaseInsensitive) == 0;
+}
+
 }  // namespace
 
-CueParser::CueParser(const SharedPtr<TagReaderClient> tagreader_client, const SharedPtr<CollectionBackendInterface> collection_backend, QObject *parent)
-    : ParserBase(tagreader_client, collection_backend, parent) {}
+CueParser::CueParser(const SharedPtr<TaggerClient> tagger_client, const SharedPtr<CollectionBackendInterface> collection_backend, QObject *parent)
+    : ParserBase(tagger_client, collection_backend, parent) {}
 
 QList<CueParser::CueEntry> CueParser::ParseEntries(QIODevice *device, const QDir &dir) {
 
@@ -152,16 +161,25 @@ QList<CueParser::CueEntry> CueParser::ParseEntries(QIODevice *device, const QDir
       // Ignore the rest of possible field types for now...
     } while (!(line = text_stream.readLine()).isNull());
 
+    // A FILE section without tracks at the end, like a FILE line followed by an empty line or a comment, has no tracks, but the tracks of the files before it are kept.
     if (line.isNull()) {
-      qLog(Warning) << "The .cue file from" << dir_path << "defines no tracks!";
-      return QList<CueEntry>();
+      if (entries.isEmpty()) {
+        qLog(Warning) << "The .cue file from" << dir_path << "defines no tracks!";
+      }
+      return entries;
     }
 
     // If this is a data file, all of its tracks will be ignored
-    bool valid_file = file_type.compare("BINARY"_L1, Qt::CaseInsensitive) != 0 && file_type.compare("MOTOROLA"_L1, Qt::CaseInsensitive) != 0;
+    bool valid_file = !IsDataFile(file_type);
 
     QString track_type;
+    int track_number = -1;
     QString index;
+    bool index_01 = false;
+    // A FILE line in a track without INDEX 01, the track continues in this file when an INDEX follows, otherwise the track stays in the previous file, and the file is for the next TRACK.
+    bool has_pending_file = false;
+    QString pending_file;
+    QString pending_file_type;
     QString artist;
     QString composer;
     QString title;
@@ -186,15 +204,21 @@ QList<CueParser::CueEntry> CueParser::ParseEntries(QIODevice *device, const QDir
         // The beginning of another track's definition - we're saving the current one for later (if it's valid of course)
         // please note that the same code is repeated just after this 'do-while' loop
         if (valid_file && !index.isEmpty() && (track_type.isEmpty() || track_type.compare(QLatin1String(kAudioTrackType), Qt::CaseInsensitive) == 0)) {
-          entries.append(CueEntry(file, index, title, artist, album_artist, album, composer, album_composer, (genre.isEmpty() ? album_genre : genre), (date.isEmpty() ? album_date : date), disc));
+          entries.append(CueEntry(file, index, title, artist, album_artist, album, composer, album_composer, (genre.isEmpty() ? album_genre : genre), (date.isEmpty() ? album_date : date), disc, track_number));
         }
 
         // Clear the state
         track_type = index = artist = composer = title = date = genre = ""_L1;
+        index_01 = false;
 
         if (!line_additional.isEmpty()) {
           track_type = line_additional;
         }
+
+        // The number of the TRACK line is used, the tracks of a data file, like in a mixed mode CD, are not added, so the position of the track would be wrong.
+        bool track_number_ok = false;
+        track_number = line_value.toInt(&track_number_ok);
+        if (!track_number_ok || track_number <= 0) track_number = -1;
 
       }
       else if (line_name.compare(QLatin1String(kIndex), Qt::CaseInsensitive) == 0) {
@@ -202,10 +226,25 @@ QList<CueParser::CueEntry> CueParser::ParseEntries(QIODevice *device, const QDir
         // We need the index's position field
         if (!line_additional.isEmpty()) {
 
+          // When the gaps are appended to the previous track, the TRACK line and the pregap with INDEX 00 are in the previous file, and the track starts with INDEX 01 after the FILE line, so the track continues in the new file.
+          // The pregap stays at the end of the previous file, so it's played with the previous track.
+          // Otherwise it's the first INDEX of the next TRACK in the new file.
+          if (has_pending_file) {
+            file = pending_file;
+            file_type = pending_file_type;
+            valid_file = !IsDataFile(file_type);
+            has_pending_file = false;
+            // The indices before are in the previous file.
+            index.clear();
+          }
+
           // If there's none "01" index, we'll just take the first one also, we'll take the "01" index even if it's the last one
           if (line_value == "01"_L1 || index.isEmpty()) {
 
             index = line_additional;
+          }
+          if (line_value == "01"_L1) {
+            index_01 = true;
           }
         }
       }
@@ -234,6 +273,13 @@ QList<CueParser::CueEntry> CueParser::ParseEntries(QIODevice *device, const QDir
         }
       }
       else if (line_name.compare(QLatin1String(kFile), Qt::CaseInsensitive) == 0) {
+        // A track without INDEX 01 can continue in the new file, which is known when an INDEX follows.
+        if (!index_01) {
+          has_pending_file = true;
+          pending_file = QDir::isAbsolutePath(line_value) ? line_value : dir.absoluteFilePath(line_value);
+          pending_file_type = splitted.size() > 2 ? splitted[2] : QString();
+          continue;
+        }
         break;
       }
 
@@ -242,7 +288,7 @@ QList<CueParser::CueEntry> CueParser::ParseEntries(QIODevice *device, const QDir
 
     // We didn't add the last song yet...
     if (valid_file && !index.isEmpty() && (track_type.isEmpty() || track_type.compare(QLatin1String(kAudioTrackType), Qt::CaseInsensitive) == 0)) {
-      entries.append(CueEntry(file, index, title, artist, album_artist, album, composer, album_composer, (genre.isEmpty() ? album_genre : genre), (date.isEmpty() ? album_date : date), disc));
+      entries.append(CueEntry(file, index, title, artist, album_artist, album, composer, album_composer, (genre.isEmpty() ? album_genre : genre), (date.isEmpty() ? album_date : date), disc, track_number));
     }
   }
 
@@ -298,26 +344,27 @@ ParserBase::LoadResult CueParser::Load(QIODevice *device, const QString &playlis
       continue;
     }
 
-    // Cue song has mtime equal to qMax(media_file_mtime, cue_sheet_mtime)
+    // Cue song has mtime equal to std::max(media_file_mtime, cue_sheet_mtime)
     if (cue_mtime.isValid()) {
-      song.set_mtime(qMax(cue_mtime.toSecsSinceEpoch(), song.mtime()));
+      song.set_mtime(std::max(cue_mtime.toSecsSinceEpoch(), song.mtime()));
     }
     song.set_cue_path(playlist_path);
 
     // Overwrite the stuff, we may have read from the file or collection, using the current .cue metadata
 
-    song.set_track(i + 1);
+    // A TRACK line without a valid number gets the position of the track.
+    song.set_track(entry.track > 0 ? entry.track : i + 1);
 
     // The last TRACK for every FILE gets it's 'end' marker from the media file's length
     if (i + 1 < entries.size() && entries.at(i).file == entries.at(i + 1).file) {
       // Incorrect indices?
-      if (!UpdateSong(entry, entries.at(i + 1).index, &song)) {
+      if (!UpdateSong(entry, entries.at(i + 1).index, song)) {
         continue;
       }
     }
     else {
       // Incorrect index?
-      if (!UpdateLastSong(entry, &song)) {
+      if (!UpdateLastSong(entry, song)) {
         continue;
       }
     }
@@ -378,7 +425,7 @@ QStringList CueParser::SplitCueLine(const QString &line) {
 }
 
 // Updates the song with data from the .cue entry. This one mustn't be used for the last song in the .cue file.
-bool CueParser::UpdateSong(const CueEntry &entry, const QString &next_index, Song *song) {
+bool CueParser::UpdateSong(const CueEntry &entry, const QString &next_index, Song &song) {
 
   qint64 beginning = IndexToMarker(entry.index);
   qint64 end = IndexToMarker(next_index);
@@ -389,22 +436,22 @@ bool CueParser::UpdateSong(const CueEntry &entry, const QString &next_index, Son
   }
 
   // Believe the CUE: Init() forces validity
-  song->Init(entry.title, entry.PrettyArtist(), entry.album, beginning, end);
-  song->set_albumartist(entry.album_artist);
-  song->set_composer(entry.PrettyComposer());
-  song->set_genre(entry.genre);
+  song.Init(entry.title, entry.PrettyArtist(), entry.album, beginning, end);
+  song.set_albumartist(entry.album_artist);
+  song.set_composer(entry.PrettyComposer());
+  song.set_genre(entry.genre);
 
   int year = entry.date.toInt();
-  if (year > 0) song->set_year(year);
+  if (year > 0) song.set_year(year);
   int disc = entry.disc.toInt();
-  if (disc > 0) song->set_disc(disc);
+  if (disc > 0) song.set_disc(disc);
 
   return true;
 
 }
 
 // Updates the song with data from the .cue entry. This one must be used only for the last song in the .cue file.
-bool CueParser::UpdateLastSong(const CueEntry &entry, Song *song) {
+bool CueParser::UpdateLastSong(const CueEntry &entry, Song &song) {
 
   qint64 beginning = IndexToMarker(entry.index);
 
@@ -414,22 +461,22 @@ bool CueParser::UpdateLastSong(const CueEntry &entry, Song *song) {
   }
 
   // Believe the CUE and force validity (like UpdateSong() does)
-  song->set_valid(true);
+  song.set_valid(true);
 
-  song->set_title(entry.title);
-  song->set_artist(entry.PrettyArtist());
-  song->set_album(entry.album);
-  song->set_albumartist(entry.album_artist);
-  song->set_genre(entry.genre);
-  song->set_composer(entry.PrettyComposer());
+  song.set_title(entry.title);
+  song.set_artist(entry.PrettyArtist());
+  song.set_album(entry.album);
+  song.set_albumartist(entry.album_artist);
+  song.set_genre(entry.genre);
+  song.set_composer(entry.PrettyComposer());
 
   int year = entry.date.toInt();
-  if (year > 0) song->set_year(year);
+  if (year > 0) song.set_year(year);
   int disc = entry.disc.toInt();
-  if (disc > 0) song->set_disc(disc);
+  if (disc > 0) song.set_disc(disc);
 
   // We don't do anything with the end here because it's already set to the end of the media file (if it exists)
-  song->set_beginning_nanosec(beginning);
+  song.set_beginning_nanosec(beginning);
 
   return true;
 
@@ -466,26 +513,36 @@ void CueParser::Save(const QString &playlist_name, const SongList &songs, QIODev
 // Looks for a track starting with one of the .cue's keywords.
 bool CueParser::TryMagic(const QByteArray &data) const {
 
-  QStringList splitted = QString::fromUtf8(data.constData()).split(u'\n');
+  // Only lines with the syntax of a CUE sheet, not just the words, a plain list of files without a header, like an M3U playlist, can have lines starting with them, for example "Tracks/01.flac", "Title Fight - Song.mp3" or "file:///music/song.mp3".
+  // FILE has the file and its type, TRACK the number and one of the track modes, and PERFORMER and TITLE a quoted value.
+  // Real CUE sheets have other file types than the standard ones too, like FLAC, but a file name like "File 01 Introduction" looks like FILE with a file and a type, so an unquoted file is only recognised with one of the standard file types.
+  static const QRegularExpression regex_cue_line(uR"(^(FILE\s+"[^"]*"\s+[a-z0-9]+|FILE\s+\S+\s+(BINARY|MOTOROLA|AIFF|WAVE|MP3)|TRACK\s+\d+\s+(AUDIO|CDG|MODE1/2048|MODE1/2352|MODE1_RAW|MODE2/2048|MODE2/2324|MODE2/2336|MODE2/2352|MODE2_RAW|CDI/2336|CDI/2352)|(PERFORMER|TITLE)\s+"[^"]*")$)"_s, QRegularExpression::CaseInsensitiveOption);
 
-  for (int i = 0; i < splitted.length(); i++) {
-    QString line = splitted.at(i).trimmed();
-    if (line.startsWith(QLatin1String(kPerformer), Qt::CaseInsensitive) ||
-        line.startsWith(QLatin1String(kTitle), Qt::CaseInsensitive) ||
-        line.startsWith(QLatin1String(kFile), Qt::CaseInsensitive) ||
-        line.startsWith(QLatin1String(kTrack), Qt::CaseInsensitive)) {
+  // Only the start of the data is checked, so the last line can be cut off, for example after long REM lines.
+  // A file name in a plain list can be cut off to look like a CUE line too, "File 01 Intro.mp3" to "File 01 Intro", so the last line is only recognised with a quoted value, which can be cut off, as FILE with an unquoted file and one of the file types, or as TRACK with a track mode.
+  static const QRegularExpression regex_last_cue_line(uR"(^((PERFORMER|TITLE)\s+"[^"]*"?|FILE\s+"[^"]*("(\s+[a-z0-9]+)?)?|FILE\s+\S+\s+(BINARY|MOTOROLA|AIFF|WAVE|MP3)|TRACK\s+\d+\s+(AUDIO|CDG|MODE1/2048|MODE1/2352|MODE1_RAW|MODE2/2048|MODE2/2324|MODE2/2336|MODE2/2352|MODE2_RAW|CDI/2336|CDI/2352))$)"_s, QRegularExpression::CaseInsensitiveOption);
+
+  // A CUE sheet is text, audio files can have a CUE sheet in their tags, for example the CUESHEET tag of FLAC files, near the start.
+  if (data.contains('\0')) {
+    return false;
+  }
+
+  // When the data ends with a complete line, the last line is empty.
+  const QStringList lines = QString::fromUtf8(data.constData(), data.size()).split(u'\n');
+  for (qsizetype i = 0; i < lines.size() - 1; ++i) {
+    if (regex_cue_line.match(lines.at(i).trimmed()).hasMatch()) {
       return true;
     }
   }
 
-  return false;
+  return regex_last_cue_line.match(lines.constLast().trimmed()).hasMatch();
 
 }
 
 QString CueParser::FindCueFilename(const QString &filename) {
 
   const QStringList cue_files = QStringList() << filename + u".cue"_s
-                                              << filename.section(u'.', 0, -2) + u".cue"_s;
+                                              << Utilities::PathWithoutFilenameExtension(filename) + u".cue"_s;
 
   for (const QString &cuefile : cue_files) {
     if (QFileInfo::exists(cuefile)) return cuefile;

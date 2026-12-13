@@ -22,9 +22,12 @@
 #include "config.h"
 
 #include <functional>
+#include <optional>
 #include <utility>
 
 #include <QtGlobal>
+#include <QMetaObject>
+#include <QList>
 #include <QWidget>
 #include <QDialog>
 #include <QtConcurrentRun>
@@ -34,6 +37,7 @@
 #include <QVariant>
 #include <QString>
 #include <QStringList>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QGroupBox>
 #include <QLineEdit>
@@ -71,6 +75,9 @@ struct FormatsResult {
   QList<Song::FileType> filetypes;
 };
 
+// The sizes album covers can be scaled down to.
+constexpr int kAlbumCoverMaxSizes[] = { 300, 500, 600, 800, 1000, 1200, 1500 };
+
 }  // namespace
 
 DeviceProperties::DeviceProperties(QWidget *parent)
@@ -89,6 +96,16 @@ DeviceProperties::DeviceProperties(QWidget *parent)
   QObject::connect(formats_timer_, &QTimer::timeout, this, &DeviceProperties::UpdateFormatsTimeout);
 
   QObject::connect(ui_->open_device, &QPushButton::clicked, this, &DeviceProperties::OpenDevice);
+  QObject::connect(ui_->albumcover_copy, &QCheckBox::toggled, this, &DeviceProperties::AlbumCoverCopyToggled);
+
+  ui_->albumcover_type->addItem(tr("Preserve as is"), static_cast<int>(MusicStorage::AlbumCoverType::PreserveAsIs));
+  ui_->albumcover_type->addItem(tr("Embedded"), static_cast<int>(MusicStorage::AlbumCoverType::Embedded));
+  ui_->albumcover_type->addItem(tr("File in album directory"), static_cast<int>(MusicStorage::AlbumCoverType::AlbumDirectory));
+
+  ui_->albumcover_max_size->addItem(tr("Preserve as is"), 0);
+  for (const int max_size : kAlbumCoverMaxSizes) {
+    ui_->albumcover_max_size->addItem(u"%1x%1"_s.arg(max_size), max_size);
+  }
 
   // Maximum height of the icon widget
   ui_->icon->setMaximumHeight(ui_->icon->iconSize().height() + ui_->icon->horizontalScrollBar()->sizeHint().height() + ui_->icon->spacing() * 2 + 5);
@@ -151,6 +168,7 @@ void DeviceProperties::ShowDevice(const QModelIndex &idx) {
   hardware_info_.clear();
 
   UpdateHardwareInfo();
+  LoadAlbumCoverOptions();
   UpdateFormats(true);
 
   show();
@@ -243,6 +261,33 @@ void DeviceProperties::UpdateHardwareInfo() {
 
 }
 
+void DeviceProperties::LoadAlbumCoverOptions() {
+
+  ui_->albumcover_copy->setChecked(index_.data(DeviceManager::Role_AlbumCoverCopy).toBool());
+
+  const int type_index = ui_->albumcover_type->findData(index_.data(DeviceManager::Role_AlbumCoverType).toInt());
+  ui_->albumcover_type->setCurrentIndex(type_index == -1 ? 0 : type_index);
+
+  // A size which is not in the list, for example from a later version, is added, so it's not changed when the properties are saved.
+  const int max_size = index_.data(DeviceManager::Role_AlbumCoverMaxSize).toInt();
+  int max_size_index = ui_->albumcover_max_size->findData(max_size);
+  if (max_size_index == -1 && max_size > 0) {
+    ui_->albumcover_max_size->addItem(u"%1x%1"_s.arg(max_size), max_size);
+    max_size_index = ui_->albumcover_max_size->count() - 1;
+  }
+  ui_->albumcover_max_size->setCurrentIndex(max_size_index == -1 ? 0 : max_size_index);
+
+  AlbumCoverCopyToggled(ui_->albumcover_copy->isChecked());
+
+}
+
+void DeviceProperties::AlbumCoverCopyToggled(const bool checked) {
+
+  ui_->albumcover_type->setEnabled(checked);
+  ui_->albumcover_max_size->setEnabled(checked);
+
+}
+
 void DeviceProperties::UpdateFormats(const bool reset) {
 
   DeviceLister *lister = device_manager_->GetLister(index_);
@@ -291,7 +336,7 @@ void DeviceProperties::UpdateFormats(const bool reset) {
 
   QFuture<FormatsResult> future = QtConcurrent::run([device]() {
     FormatsResult result;
-    result.success = device->GetSupportedFiletypes(&result.filetypes);
+    result.success = device->GetSupportedFiletypes(result.filetypes);
     return result;
   });
   QFutureWatcher<FormatsResult> *watcher = new QFutureWatcher<FormatsResult>(this);
@@ -334,7 +379,11 @@ void DeviceProperties::accept() {
     mode = MusicStorage::TranscodeMode::Transcode_Unsupported;
 
   // Transcode format
-  Song::FileType format = static_cast<Song::FileType>(ui_->transcode_format->itemData(ui_->transcode_format->currentIndex()).toInt());
+  // The format can only be chosen when the formats of the device are loaded, otherwise the format is not set for this device, so the saved format is kept.
+  Song::FileType format = static_cast<Song::FileType>(index_.data(DeviceManager::Role_TranscodeFormat).toInt());
+  if (ui_->formats_stack->currentWidget() == ui_->formats_page) {
+    format = static_cast<Song::FileType>(ui_->transcode_format->itemData(ui_->transcode_format->currentIndex()).toInt());
+  }
 
   // By default no icon is selected and thus no current item is selected
   QString icon_name;
@@ -342,7 +391,12 @@ void DeviceProperties::accept() {
     icon_name = ui_->icon->currentItem()->data(Qt::UserRole).toString();
   }
 
-  device_manager_->SetDeviceOptions(index_, ui_->name->text(), icon_name, mode, format);
+  MusicStorage::AlbumCoverOptions albumcover_options;
+  albumcover_options.copy = ui_->albumcover_copy->isChecked();
+  albumcover_options.type = static_cast<MusicStorage::AlbumCoverType>(ui_->albumcover_type->currentData().toInt());
+  albumcover_options.max_size = ui_->albumcover_max_size->currentData().toInt();
+
+  device_manager_->SetDeviceOptions(index_, ui_->name->text(), icon_name, mode, format, albumcover_options);
 
 }
 

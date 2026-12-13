@@ -33,6 +33,7 @@
 #include <QFuture>
 #include <QVariant>
 #include <QString>
+#include <QStringList>
 #include <QList>
 #include <QMap>
 #include <QHash>
@@ -40,7 +41,8 @@
 
 #include "includes/shared_ptr.h"
 #include "core/song.h"
-#include "tagreader/tagreaderclient.h"
+#include "covermanager/confirmedcoverfiles.h"
+#include "tagger/taggerclient.h"
 #include "playlist/playlistitem.h"
 #include "covermanager/albumcoverimageresult.h"
 #include "lyrics/lyricssearchresult.h"
@@ -71,7 +73,7 @@ class SongEditor : public QDialog {
   Q_OBJECT
 
  public:
-  explicit SongEditor(const SharedPtr<TagReaderClient> tagreader_client,
+  explicit SongEditor(const SharedPtr<TaggerClient> tagger_client,
                       const SharedPtr<CollectionBackend> collection_backend,
                       const SharedPtr<LyricsProviders> lyrics_providers,
                       QWidget *parent = nullptr);
@@ -94,6 +96,8 @@ class SongEditor : public QDialog {
   void PendingSongsSet();
 
  protected:
+  quint64 songs_generation() const { return songs_generation_; }
+
   // Only used by the tag editor, it's here since it's part of the song data.
   enum class UpdateCoverAction {
     None = 0,
@@ -115,6 +119,8 @@ class SongEditor : public QDialog {
     Song current_;
     // The cover is only changed by the tag editor.
     UpdateCoverAction cover_action_;
+    // The cover files outside the album cover cache directory which the user confirmed deleting, only these are deleted when saving, if they're unchanged.
+    ConfirmedCoverFiles cover_delete_confirmed_files_;
     AlbumCoverImageResult cover_result_;
     // Where the lyrics were stored before a storage type was preselected for the editor, None if they were not stored anywhere.
     Song::StorageType stored_lyrics_storage_type_;
@@ -145,7 +151,7 @@ class SongEditor : public QDialog {
   void UpdateUI(const QModelIndexList &indexes);
 
   // Updates the lyrics storage and writes the LRC file for saving the song, returns whether the lyrics and synchronized lyrics were changed.
-  void PrepareLyricsForSave(Data *tag_data, bool *lyrics_changed, bool *synced_lyrics_changed);
+  void PrepareLyricsForSave(Data &tag_data, bool &lyrics_changed, bool &synced_lyrics_changed);
   // Saves only the lyrics of the song, the other fields are saved as they were loaded.
   void SaveLyricsData(const int row, const bool lyrics_changed, const bool synced_lyrics_changed);
   // Reverts the lyrics of the song which could not be saved, so the songs only have the lyrics which were saved when the editor is accepted.
@@ -160,7 +166,7 @@ class SongEditor : public QDialog {
 
   static const char kTagsDifferentHintText[];
 
-  const SharedPtr<TagReaderClient> tagreader_client_;
+  const SharedPtr<TaggerClient> tagger_client_;
   const SharedPtr<CollectionBackend> collection_backend_;
 
   QList<Data> data_;
@@ -225,10 +231,10 @@ class SongEditor : public QDialog {
   // Removes the requests for completing the lyrics automatically for the song, so they don't replace the chosen lyrics.
   void CancelFetchLyricsForSong(const int row, const bool synced);
 
-  static void SetAvailableStorageTypes(Song *song, const bool save_lyrics_to_tags);
+  static void SetAvailableStorageTypes(Song &song, const bool save_lyrics_to_tags);
   void UpdateStorageComboBox(QComboBox *combobox, const Data &tag_data, const bool synced);
   void StorageComboBoxChanged(QComboBox *combobox, const int index, const bool synced);
-  static bool SaveSyncedLyricsToLrcFile(Song *song);
+  static bool SaveSyncedLyricsToLrcFile(Song &song);
   // Writes only the lyrics and synchronized lyrics tags, first the lyrics, then the synchronized lyrics.
   // With lyrics_tag_written, the lyrics tag was already written before the synchronized lyrics tag.
   void SaveLyricsTags(const int row, const QString &filename, const Song &song, const bool lyrics_changed, const bool synced_lyrics_changed, const bool write_lyrics_tag, const bool write_synced_lyrics_tag, const bool lyrics_tag_written = false);
@@ -270,7 +276,7 @@ class SongEditor : public QDialog {
   QSet<int> lyrics_rows_found_;
   // What to search for, it's the same in both lyrics tabs.
   LyricsSearchType lyrics_search_type_;
-  // Changed when other songs are set, to know whether the songs were replaced while the lyrics search dialog was open.
+  // Changed when other songs are set, to know whether the songs were replaced while a dialog was open.
   quint64 songs_generation_;
 
   // Default for new lyrics from the collection settings, read before loading the songs.

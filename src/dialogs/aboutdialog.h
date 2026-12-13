@@ -54,6 +54,7 @@ class AboutDialog : public QDialog {
 
   QString MainHtml() const;
   QString ContributorsHtml() const;
+  static QString SectionHtml(const QString &title, const QList<Person> &persons);
   static QString PersonToHtml(const Person &person);
 
  private:

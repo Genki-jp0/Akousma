@@ -1,7 +1,7 @@
 # Akousma
 
 Akousma is a **music player and music collection organizer**, a fork of [Strawberry Music Player](https://github.com/strawberrymusicplayer/strawberry), developed by Genki (genki_jp0).
-It’s written in **C++ using the Qt framework**, designed for **audiophiles and music collectors**.
+It’s written in **C++ using the Qt framework** and GStreamer, designed for **audiophiles and music collectors**.
 
 ![Screenshot of Akousma](data/screenshot/screenshot.png)
 
@@ -36,15 +36,15 @@ Before creating a new GitHub issue:
 - Audio analyzer, equalizer, moodbar, and waveform seek bar
 - Volume normalization with ReplayGain and EBU R128 loudness analysis
 - Editing tags, and fetching missing tags via acoustic fingerprinting using [AcoustID](https://acoustid.org/) and [MusicBrainz](https://musicbrainz.org/)
-- Album cover art from: [Last.fm](https://www.last.fm/), [MusicBrainz](https://musicbrainz.org/), [Discogs](https://www.discogs.com/), [Musixmatch](https://www.musixmatch.com/), [Deezer](https://www.deezer.com/), [Tidal](https://www.tidal.com/), [Qobuz](https://www.qobuz.com/), [Spotify](https://www.spotify.com/)
-- Lyrics from: [Genius](https://genius.com/), [Musixmatch](https://www.musixmatch.com/), [lyrics.ovh](https://lyrics.ovh/), [songlyrics](https://www.songlyrics.com/), [azlyrics](https://www.azlyrics.com/), [elyrics](https://www.elyrics.net/), [letras](https://www.letras.mus.br) and [lrclib.net](https://lrclib.net/)
+- Album cover art from: [Last.fm](https://www.last.fm/), [MusicBrainz](https://musicbrainz.org/), [Discogs](https://www.discogs.com/), [Deezer](https://www.deezer.com/), [Tidal](https://www.tidal.com/), [Qobuz](https://www.qobuz.com/) and [Spotify](https://www.spotify.com/)
+- Lyrics from: [Genius](https://genius.com/), [lyrics.ovh](https://lyrics.ovh/), [songlyrics](https://www.songlyrics.com/), [azlyrics](https://www.azlyrics.com/), [elyrics](https://www.elyrics.net/), [letras](https://www.letras.mus.br) and [lrclib.net](https://lrclib.net/)
 - Audio format conversion (transcoding) to MP3, AAC, FLAC, Ogg Vorbis, Opus, Speex, WavPack, and ASF
 - Music transfer to USB, MTP and iPod devices
-- Scrobbling to [Last.fm](https://www.last.fm/), [ListenBrainz](https://listenbrainz.org/), and Subsonic
+- Scrobbling to [Last.fm](https://www.last.fm/), [ListenBrainz](https://listenbrainz.org/) and Subsonic
 - Global keyboard shortcuts (Linux, macOS, and Windows)
 - Discord Rich Presence
 - Audio CD playback
-- Internet radio from [Radio Paradise](https://radioparadise.com/), [SomaFM](https://somafm.com/), [Radio Browser](https://www.radio-browser.info/), and custom streams
+- Integrated radio stream support for [Radio Paradise](https://radioparadise.com/), [SomaFM](https://somafm.com/) and [Radio Browser](https://www.radio-browser.info/)
 - Streaming from Subsonic-compatible servers
 - Unofficial Tidal, Spotify, and Qobuz integration
 - Import settings, collection, album covers, smart playlists and saved passwords from Strawberry or Clementine
@@ -60,8 +60,8 @@ Before creating a new GitHub issue:
 To build Akousma from source, you’ll need:
 
 **Dependencies:**
+- C++20 compatible compiler
 - [CMake 3.25 or higher](https://cmake.org/)
-- C/C++ compiler ([GCC](https://gcc.gnu.org/), [Clang](https://clang.llvm.org/), or [MSVC](https://visualstudio.microsoft.com/vs/features/cplusplus/))
 - [pkg-config](https://www.freedesktop.org/wiki/Software/pkg-config/) or [pkgconf](https://github.com/pkgconf/pkgconf)
 - [GLib](https://developer.gnome.org/glib/)
 - [OpenSSL](https://www.openssl.org/)

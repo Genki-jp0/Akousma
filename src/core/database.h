@@ -29,7 +29,6 @@
 #include <QtGlobal>
 #include <QObject>
 #include <QMutex>
-#include <QMap>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QString>
@@ -56,16 +55,6 @@ class Database : public QObject {
   // The collection database file the application uses.
   static QString DefaultFilename();
 
-  struct AttachedDatabase {
-    AttachedDatabase() : is_temporary_(false) {}
-    AttachedDatabase(const QString &filename, const QString &schema, bool is_temporary)
-        : filename_(filename), schema_(schema), is_temporary_(is_temporary) {}
-
-    QString filename_;
-    QString schema_;
-    bool is_temporary_;
-  };
-
   void ExitAsync();
   QSqlDatabase Connect();
   void Close();
@@ -74,7 +63,6 @@ class Database : public QObject {
 
   QRecursiveMutex *Mutex() { return &mutex_; }
 
-  void RecreateAttachedDb(const QString &database_name);
   bool ExecSchemaCommands(QSqlDatabase &db, const QString &schema, const int schema_version, QString &error, const bool in_transaction = false);
 
   int startup_schema_version() const { return startup_schema_version_; }
@@ -88,14 +76,9 @@ class Database : public QObject {
   DatabaseHealth::State open_state() const;
   QString open_error() const;
 
-  void AttachDatabase(const QString &database_name, const AttachedDatabase &database);
-  void AttachDatabaseOnDbConnection(const QString &database_name, const AttachedDatabase &database, QSqlDatabase &db);
-  void DetachDatabase(const QString &database_name);
-
  Q_SIGNALS:
   void ExitFinished();
   void Error(const QString &error);
-  void Errors(const QStringList &errors);
 
  private Q_SLOTS:
   void Exit();
@@ -115,7 +98,6 @@ class Database : public QObject {
   bool UpdateDatabaseSchema(const int version, QSqlDatabase &db, QString &error);
   void SetOpenState(const DatabaseHealth::State state, const QString &error = QString());
   QSqlDatabase OpenFailed(QSqlDatabase &db, const DatabaseHealth::State state, const QString &error, const bool first_connect);
-  void UrlEncodeFilenameColumn(const QString &table, QSqlDatabase &db);
   QStringList SongsTables(QSqlDatabase &db, const int schema_version);
   static int SchemaVersion(sqlite3 *connection);
   bool IntegrityCheck(sqlite3 *connection);
@@ -123,9 +105,6 @@ class Database : public QObject {
   static bool OpenDatabase(const QString &filename, sqlite3 **connection);
 
   SharedPtr<TaskManager> task_manager_;
-
-  // Alias -> filename
-  QMap<QString, AttachedDatabase> attached_databases_;
 
   QString directory_;
   QMutex connect_mutex_;
@@ -142,9 +121,6 @@ class Database : public QObject {
 
   // Used by tests
   QString injected_database_name_;
-
-  uint query_hash_;
-  QStringList query_cache_;
 
   // This is the schema version of Strawberry's DB from the app's last run.
   int startup_schema_version_;
