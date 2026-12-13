@@ -463,11 +463,27 @@ void CollectionBackend::RemoveDirectoryAsync(const CollectionDirectory &dir) {
 
 void CollectionBackend::RemoveDirectory(const CollectionDirectory &dir) {
 
-  // Remove songs first
-  DeleteSongs(FindSongsInDirectory(dir.id));
-
   QMutexLocker l(db_->Mutex());
   QSqlDatabase db(db_->Connect());
+
+  // The directory can be removed again before it's known that it was removed, like when the settings are saved twice, and another directory added since then can have its ID, so it's only removed when it still has the path.
+  {
+    SqlQuery q(db);
+    q.prepare(QStringLiteral("SELECT ROWID FROM %1 WHERE ROWID = :id AND path = :path").arg(dirs_table_));
+    q.BindValue(u":id"_s, dir.id);
+    q.BindValue(u":path"_s, dir.path);
+    if (!q.Exec()) {
+      db_->ReportErrors(q);
+      return;
+    }
+    if (!q.next()) {
+      qLog(Debug) << "Collection directory" << dir.path << "with ID" << dir.id << "was already removed";
+      return;
+    }
+  }
+
+  // Remove songs first
+  DeleteSongs(FindSongsInDirectory(dir.id));
 
   ScopedTransaction transaction(&db);
 
@@ -2197,47 +2213,50 @@ void CollectionBackend::ClearAlbumArt(const QString &effective_albumartist, cons
 
 }
 
-void CollectionBackend::ForceCompilation(const QString &album, const QStringList &artists, const bool on) {
+void CollectionBackend::ForceCompilation(const QString &album, const QStringList &artists, const QStringList &directories, const bool on) {
 
   QMutexLocker l(db_->Mutex());
   QSqlDatabase db(db_->Connect());
-  SongList songs;
 
+  // Only the songs in the directories are changed, an album with the same name in another directory is another album, like when compilations are detected.
+  QStringList song_ids;
   for (const QString &artist : artists) {
-
-    // Update the songs
     // The songs without an artist are only the songs of the album without an artist, not the songs of all artists, an empty artist is stored as an empty string.
     SqlQuery q(db);
-    q.prepare(QStringLiteral("UPDATE %1 SET compilation_on = :compilation_on, compilation_off = :compilation_off, compilation_effective = ((compilation OR compilation_detected OR :compilation_on) AND NOT :compilation_off) + 0 WHERE album = :album AND artist = :artist AND unavailable = 0").arg(songs_table_));
-    q.BindValue(u":compilation_on"_s, on ? 1 : 0);
-    q.BindValue(u":compilation_off"_s, on ? 0 : 1);
+    q.prepare(QStringLiteral("SELECT %1 FROM %2 WHERE album = :album AND artist = :artist AND unavailable = 0").arg(Song::kRowIdColumnSpec, songs_table_));
     q.BindValue(u":album"_s, album);
     q.BindStringValue(u":artist"_s, artist);
-
     if (!q.Exec()) {
       db_->ReportErrors(q);
       return;
     }
-
-    // Get the updated songs
-
-    CollectionQuery query(db, songs_table_);
-    query.SetColumnSpec(Song::kRowIdColumnSpec);
-    query.AddWhere(u"album"_s, album);
-    query.AddWhere(u"artist"_s, artist);
-
-    if (!query.Exec()) {
-      ReportErrors(query);
-      return;
-    }
-
-    while (query.Next()) {
+    while (q.next()) {
       Song song(source_);
-      song.InitFromQuery(query, true);
-      songs << song;
+      song.InitFromQuery(q, true);
+      if (directories.contains(song.url().toString(QUrl::PreferLocalFile | QUrl::RemoveFilename))) {
+        song_ids << QString::number(song.id());
+      }
     }
   }
 
+  if (song_ids.isEmpty()) return;
+
+  ScopedTransaction transaction(&db);
+  if (!transaction.started()) return;
+  for (const QString &song_id : std::as_const(song_ids)) {
+    SqlQuery q(db);
+    q.prepare(QStringLiteral("UPDATE %1 SET compilation_on = :compilation_on, compilation_off = :compilation_off, compilation_effective = ((compilation OR compilation_detected OR :compilation_on) AND NOT :compilation_off) + 0 WHERE ROWID = :id").arg(songs_table_));
+    q.BindValue(u":compilation_on"_s, on ? 1 : 0);
+    q.BindValue(u":compilation_off"_s, on ? 0 : 1);
+    q.BindValue(u":id"_s, song_id.toInt());
+    if (!q.Exec()) {
+      db_->ReportErrors(q);
+      return;
+    }
+  }
+  if (!transaction.Commit()) return;
+
+  const SongList songs = GetSongsById(song_ids, db);
   if (!songs.isEmpty()) {
     Q_EMIT SongsChanged(songs);
   }
@@ -2361,10 +2380,14 @@ void CollectionBackend::DeleteAll() {
       }
     }
 
-    t.Commit();
+    if (!t.Commit()) return;
   }
 
   Q_EMIT DatabaseReset();
+
+  UpdateTotalSongCountAsync();
+  UpdateTotalArtistCountAsync();
+  UpdateTotalAlbumCountAsync();
 
 }
 

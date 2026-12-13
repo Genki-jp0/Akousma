@@ -25,8 +25,10 @@
 
 #include "gtest_include.h"
 
+#include <QCoreApplication>
 #include <QFileInfo>
 #include <QSet>
+#include <QPair>
 #include <QSignalSpy>
 #include <QUrl>
 #include <QStringList>
@@ -128,6 +130,38 @@ TEST_F(CollectionBackendTest, RemoveDirectory) {
   dir = spy[0][0].value<CollectionDirectory>();
   EXPECT_EQ(u"/tmp"_s, dir.path);
   EXPECT_EQ(1, dir.id);
+
+}
+
+// Regression test: a directory removed twice, like when the settings were saved again before it was known that it was removed, also removed the directory added since then, which got its ID.
+TEST_F(CollectionBackendTest, DirectoryRemovedTwiceDoesNotRemoveDirectoryWithItsID) {
+
+  backend_->AddDirectory(u"/music/removed"_s);
+  const CollectionDirectoryList removed_dirs = backend_->GetAllDirectories();
+  ASSERT_EQ(1, removed_dirs.count());
+  const CollectionDirectory removed_dir = removed_dirs.constFirst();
+  backend_->RemoveDirectory(removed_dir);
+
+  backend_->AddDirectory(u"/music/added"_s);
+  const CollectionDirectoryList added_dirs = backend_->GetAllDirectories();
+  ASSERT_EQ(1, added_dirs.count());
+  const CollectionDirectory added_dir = added_dirs.constFirst();
+  ASSERT_EQ(removed_dir.id, added_dir.id);
+  Song song = MakeDummySong(added_dir.id);
+  song.set_url(QUrl::fromLocalFile(u"/music/added/song.flac"_s));
+  backend_->AddOrUpdateSongs(SongList() << song);
+  backend_->AddOrUpdateSubdirs(CollectionSubdirectoryList() << Subdir(added_dir.id, u"/music/added/album"_s));
+  ASSERT_EQ(1, backend_->GetAllSongs().count());
+
+  QSignalSpy spy(&*backend_, &CollectionBackend::DirectoryDeleted);
+  backend_->RemoveDirectory(removed_dir);
+
+  EXPECT_EQ(0, spy.count());
+  const CollectionDirectoryList dirs = backend_->GetAllDirectories();
+  ASSERT_EQ(1, dirs.count());
+  EXPECT_EQ(u"/music/added"_s, dirs.constFirst().path);
+  EXPECT_EQ(1, backend_->GetAllSongs().count());
+  EXPECT_EQ(1, backend_->SubdirsInDirectory(added_dir.id).count());
 
 }
 
@@ -2319,7 +2353,7 @@ TEST_F(CollectionBackendTest, ForceCompilationWithoutArtistOnlyChangesSongsWitho
     SCOPED_TRACE(on ? "Show in various artists" : "Don't show in various artists");
 
     QSignalSpy changed_spy(&*backend_, &CollectionBackend::SongsChanged);
-    backend_->ForceCompilation(u"Greatest Hits"_s, QStringList() << QString(), on);
+    backend_->ForceCompilation(u"Greatest Hits"_s, QStringList() << QString(), QStringList() << u"/tmp/album0/"_s << u"/tmp/album1/"_s << u"/tmp/album2/"_s, on);
 
     ASSERT_EQ(1, changed_spy.size());
     const SongList changed_songs = *(reinterpret_cast<SongList*>(changed_spy[0][0].data()));
@@ -2338,6 +2372,89 @@ TEST_F(CollectionBackendTest, ForceCompilationWithoutArtistOnlyChangesSongsWitho
         EXPECT_FALSE(song.compilation_on()) << song.artist().toStdString();
         EXPECT_FALSE(song.compilation_off()) << song.artist().toStdString();
         EXPECT_FALSE(song.is_compilation()) << song.artist().toStdString();
+      }
+    }
+  }
+
+}
+
+// Regression test: deleting all songs, like for a streaming service, didn't update the total counts, so the collection was shown as having songs.
+TEST_F(CollectionBackendTest, DeleteAllUpdatesTotalCounts) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+  Song song = MakeDummySong(1);
+  song.set_url(QUrl::fromLocalFile(u"/tmp/song.flac"_s));
+  song.set_title(u"Title"_s);
+  song.set_artist(u"Artist"_s);
+  song.set_album(u"Album"_s);
+  backend_->AddOrUpdateSongs(SongList() << song);
+  ASSERT_EQ(1, backend_->GetAllSongs().count());
+  // The total counts updated for the added song are not mistaken for the ones updated for deleting all songs.
+  QCoreApplication::processEvents();
+
+  QSignalSpy song_count_spy(&*backend_, &CollectionBackend::TotalSongCountUpdated);
+  QSignalSpy artist_count_spy(&*backend_, &CollectionBackend::TotalArtistCountUpdated);
+  QSignalSpy album_count_spy(&*backend_, &CollectionBackend::TotalAlbumCountUpdated);
+  backend_->DeleteAll();
+  for (QSignalSpy *spy : {&song_count_spy, &artist_count_spy, &album_count_spy}) {
+    if (spy->isEmpty()) spy->wait(1000);
+  }
+
+  EXPECT_TRUE(backend_->GetAllSongs().isEmpty());
+  ASSERT_FALSE(song_count_spy.isEmpty());
+  ASSERT_FALSE(artist_count_spy.isEmpty());
+  ASSERT_FALSE(album_count_spy.isEmpty());
+  EXPECT_EQ(0, song_count_spy.last().at(0).toInt());
+  EXPECT_EQ(0, artist_count_spy.last().at(0).toInt());
+  EXPECT_EQ(0, album_count_spy.last().at(0).toInt());
+
+}
+
+// Regression test: the songs of the artists with the album name were changed in all directories, so showing an album in various artists also changed the albums of the artists with the same name in other directories.
+TEST_F(CollectionBackendTest, ForceCompilationOnlyChangesSongsInTheDirectories) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+
+  SongList songs;
+  const QList<QPair<QString, QString>> artists_and_filenames = QList<QPair<QString, QString>>()
+    << qMakePair(u"Queen"_s, u"/tmp/Greatest Hits/01.flac"_s)
+    << qMakePair(u"David Bowie"_s, u"/tmp/Greatest Hits/02.flac"_s)
+    << qMakePair(u"Queen"_s, u"/tmp/Queen/Greatest Hits/01.flac"_s)
+    << qMakePair(u"David Bowie"_s, u"/tmp/David Bowie/Greatest Hits/01.flac"_s);
+  for (const QPair<QString, QString> &artist_and_filename : artists_and_filenames) {
+    Song song = MakeDummySong(1);
+    song.set_url(QUrl::fromLocalFile(artist_and_filename.second));
+    song.set_title(artist_and_filename.second);
+    song.set_artist(artist_and_filename.first);
+    song.set_album(u"Greatest Hits"_s);
+    songs << song;
+  }
+  backend_->AddOrUpdateSongs(songs);
+  ASSERT_EQ(4, backend_->GetAllSongs().count());
+
+  for (const bool on : {true, false}) {
+    SCOPED_TRACE(on ? "Show in various artists" : "Don't show in various artists");
+
+    QSignalSpy changed_spy(&*backend_, &CollectionBackend::SongsChanged);
+    backend_->ForceCompilation(u"Greatest Hits"_s, QStringList() << u"Queen"_s << u"David Bowie"_s, QStringList() << u"/tmp/Greatest Hits/"_s, on);
+
+    ASSERT_EQ(1, changed_spy.size());
+    const SongList changed_songs = *(reinterpret_cast<SongList*>(changed_spy[0][0].data()));
+    EXPECT_EQ(2, changed_songs.size());
+
+    const SongList collection_songs = backend_->GetAllSongs();
+    ASSERT_EQ(4, collection_songs.count());
+    for (const Song &song : collection_songs) {
+      const std::string filename = song.url().toLocalFile().toStdString();
+      if (song.url().toLocalFile().startsWith(u"/tmp/Greatest Hits/"_s)) {
+        EXPECT_EQ(on, song.compilation_on()) << filename;
+        EXPECT_EQ(!on, song.compilation_off()) << filename;
+        EXPECT_EQ(on, song.is_compilation()) << filename;
+      }
+      else {
+        EXPECT_FALSE(song.compilation_on()) << filename;
+        EXPECT_FALSE(song.compilation_off()) << filename;
+        EXPECT_FALSE(song.is_compilation()) << filename;
       }
     }
   }

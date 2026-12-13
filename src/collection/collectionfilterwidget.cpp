@@ -358,7 +358,10 @@ QActionGroup *CollectionFilterWidget::CreateGroupByActions(const QString &saved_
   sep2->setSeparator(true);
   ret->addAction(sep2);
 
-  ret->addAction(CreateGroupByAction(tr("Advanced grouping..."), parent, CollectionModel::Grouping()));
+  // The advanced grouping has no grouping, a saved grouping can have none as the first level.
+  QAction *action_advanced = new QAction(tr("Advanced grouping..."), parent);
+  action_advanced->setCheckable(true);
+  ret->addAction(action_advanced);
 
   return ret;
 
@@ -368,10 +371,7 @@ QAction *CollectionFilterWidget::CreateGroupByAction(const QString &text, QObjec
 
   QAction *ret = new QAction(text, parent);
   ret->setCheckable(true);
-
-  if (grouping.first != CollectionModel::GroupBy::None) {
-    ret->setProperty("group_by", QVariant::fromValue(grouping));
-  }
+  ret->setProperty("group_by", QVariant::fromValue(grouping));
 
   return ret;
 
@@ -400,6 +400,7 @@ void CollectionFilterWidget::SaveGroupBy() {
   s.endGroup();
 
   UpdateGroupByActions();
+  Q_EMIT SavedGroupingsChanged();
 
 }
 
@@ -408,6 +409,7 @@ void CollectionFilterWidget::ShowGroupingManager() {
   if (!groupings_manager_) {
     groupings_manager_ = new SavedGroupingManager(saved_groupings_settings_group_, this);
     QObject::connect(groupings_manager_, &SavedGroupingManager::UpdateGroupByActions, this, &CollectionFilterWidget::UpdateGroupByActions);
+    QObject::connect(groupings_manager_, &SavedGroupingManager::UpdateGroupByActions, this, &CollectionFilterWidget::SavedGroupingsChanged);
   }
 
   groupings_manager_->UpdateModel();

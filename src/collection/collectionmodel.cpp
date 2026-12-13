@@ -41,6 +41,7 @@
 #include <QSet>
 #include <QHash>
 #include <QMap>
+#include <QPair>
 #include <QMetaType>
 #include <QVariant>
 #include <QString>
@@ -96,6 +97,7 @@ CollectionModel::CollectionModel(const SharedPtr<CollectionBackend> backend, con
       pixmap_no_cover_device_pixel_ratio_(0),
       icon_artist_(IconLoader::Load(u"folder-sound"_s)),
       use_disk_cache_(false),
+      cover_types_(AlbumCoverLoaderOptions::LoadTypes()),
       total_song_count_(0),
       total_artist_count_(0),
       total_album_count_(0),
@@ -247,7 +249,10 @@ void CollectionModel::ReloadSettings() {
 
   settings.endGroup();
 
-  cover_types_ = AlbumCoverLoaderOptions::LoadTypes();
+  // The thumbnails could be of a type of cover which is no longer used, or of another type than the first one now.
+  const AlbumCoverLoaderOptions::Types cover_types = AlbumCoverLoaderOptions::LoadTypes();
+  const bool cover_types_changed = cover_types != cover_types_;
+  cover_types_ = cover_types;
 
   if (show_pretty_covers != options_current_.show_pretty_covers ||
       show_dividers != options_current_.show_dividers ||
@@ -264,8 +269,12 @@ void CollectionModel::ReloadSettings() {
     ScheduleReset();
   }
 
-  if (!use_disk_cache_) {
+  if (cover_types_changed) {
     ClearIconDiskCache();
+  }
+  else if (!use_disk_cache_ && icon_disk_cache_) {
+    // The thumbnails in the pixmap cache are still used without the disk cache.
+    icon_disk_cache_->clear();
   }
 
 }
@@ -660,11 +669,11 @@ void CollectionModel::AddReAddOrUpdateSongsInternal(const SongList &songs) {
   // Re-queuing appended them to the back of updates_, so when this ran inside a bulk transaction the surrounding layout-change transaction wrapped no tree mutation at all (an empty relayout) and the real work landed in a *second* transaction one tick later — wasting a relayout.
   // It also let those changes fall behind a queued Reset and be lost. Removing first keeps re-added songs (same id, new container) from being skipped.
   // The sort texts of the containers are updated after the songs are added again, a song with a changed container key is often added to the same container, it still has the sort text of the container.
-  QSet<CollectionItem*> sort_text_containers;
-  RemoveSongNodes(songs_removed, sort_text_containers);
+  QSet<CollectionItem*> containers_from_songs;
+  RemoveSongNodes(songs_removed, containers_from_songs);
   UpdateSongsInternal(songs_updated);
   AddSongsInternal(songs_added);
-  UpdateContainerSortTextsFromSongs(sort_text_containers);
+  UpdateContainerSortTextsFromSongs(containers_from_songs);
 
 }
 
@@ -743,6 +752,7 @@ void CollectionModel::UpdateSongsInternal(const SongList &songs) {
   if (loading_) return;
 
   QList<CollectionItem*> album_parents;
+  QSet<QString> song_cache_keys;
   QList<CollectionItem*> changed_containers;
   QSet<QString> previous_divider_keys;
 
@@ -763,8 +773,18 @@ void CollectionModel::UpdateSongsInternal(const SongList &songs) {
     const bool filter_string_result_changed = filter_->FilterStringAccepts(old_song) != filter_->FilterStringAccepts(new_song);
     SetSongItemData(item, new_song);
     UpdateContainerSortTexts(item, old_song, changed_containers, previous_divider_keys);
+    // The album thumbnail of a container is from another song when the album or disc of the song it's from changed.
+    const QString old_album_icon_cache_key = AlbumIconPixmapCacheKey(backend_->source(), old_song);
+    if (AlbumIconPixmapCacheKey(backend_->source(), new_song) != old_album_icon_cache_key) {
+      for (CollectionItem *container = item->parent; container != root_; container = container->parent) {
+        if (container->album_icon_cache_key == old_album_icon_cache_key) {
+          UpdateAlbumIconCacheKeyFromSongs(container, changed_containers);
+        }
+      }
+    }
     if (art_changed) {
       AddAlbumParents(item, album_parents);
+      song_cache_keys << AlbumIconPixmapCacheKey(backend_->source(), old_song) << AlbumIconPixmapCacheKey(backend_->source(), new_song);
     }
     if (song_title_data_changed || filter_data_changed || filter_string_result_changed) {
       qLog(Debug) << "Song metadata and title for" << new_song.id() << new_song.PrettyTitleWithArtist() << "changed, informing model";
@@ -777,7 +797,7 @@ void CollectionModel::UpdateSongsInternal(const SongList &songs) {
     }
   }
 
-  ClearAlbumIcons(album_parents);
+  ClearAlbumIcons(album_parents, song_cache_keys);
 
   // The containers are sorted again by the filter when it's informed of the change.
   if (!bulk_mode_) {
@@ -881,13 +901,13 @@ void CollectionModel::UpdateContainerSortTextFromSongs(CollectionItem *container
 
 void CollectionModel::RemoveSongsInternal(const SongList &songs) {
 
-  QSet<CollectionItem*> sort_text_containers;
-  RemoveSongNodes(songs, sort_text_containers);
-  UpdateContainerSortTextsFromSongs(sort_text_containers);
+  QSet<CollectionItem*> containers_from_songs;
+  RemoveSongNodes(songs, containers_from_songs);
+  UpdateContainerSortTextsFromSongs(containers_from_songs);
 
 }
 
-void CollectionModel::RemoveSongNodes(const SongList &songs, QSet<CollectionItem*> &sort_text_containers) {
+void CollectionModel::RemoveSongNodes(const SongList &songs, QSet<CollectionItem*> &containers_from_songs) {
 
   if (loading_) return;
 
@@ -903,12 +923,13 @@ void CollectionModel::RemoveSongNodes(const SongList &songs, QSet<CollectionItem
     CollectionItem *node = song_nodes_.take(song.id());
     nodes_by_parent[node->parent] << node;
     if (node->parent != root_) parents << node->parent;
-    // The sort text of a container is from the song it was created for, or the last song which changed it, when that song is removed it's from one of the other songs.
+    // The sort text and the album thumbnail of a container are from the song it was created for, or the last song which changed it, when that song is removed they're from one of the other songs.
+    const QString album_icon_cache_key = AlbumIconPixmapCacheKey(backend_->source(), node->metadata);
     for (CollectionItem *container = node->parent; container != root_; container = container->parent) {
       if (IsCompilationArtistNode(container)) continue;
       QString divider_key;
-      if (ContainerSortText(container, node->metadata, divider_key) == container->sort_text) {
-        sort_text_containers << container;
+      if (ContainerSortText(container, node->metadata, divider_key) == container->sort_text || (!container->album_icon_cache_key.isEmpty() && container->album_icon_cache_key == album_icon_cache_key)) {
+        containers_from_songs << container;
       }
     }
   }
@@ -931,7 +952,7 @@ void CollectionModel::RemoveSongNodes(const SongList &songs, QSet<CollectionItem
 
       // Consider its parent for the next round
       if (node->parent != root_) parents << node->parent;
-      sort_text_containers.remove(node);
+      containers_from_songs.remove(node);
 
       // Maybe consider its divider node.
       // Use the key captured at creation: a container's own metadata is never populated, so recomputing DividerKey here would be wrong for group-bys that derive the key from song fields (e.g. year/samplerate), leaving the divider orphaned.
@@ -967,6 +988,7 @@ void CollectionModel::UpdateContainerSortTextsFromSongs(const QSet<CollectionIte
   QSet<QString> previous_divider_keys;
   for (CollectionItem *container : containers) {
     UpdateContainerSortTextFromSongs(container, changed_containers, previous_divider_keys);
+    UpdateAlbumIconCacheKeyFromSongs(container, changed_containers);
   }
   // The containers are sorted again by the filter when it's informed of the change.
   if (!bulk_mode_) {
@@ -977,6 +999,35 @@ void CollectionModel::UpdateContainerSortTextsFromSongs(const QSet<CollectionIte
   }
 
   RemoveUnusedDividers(previous_divider_keys);
+
+}
+
+void CollectionModel::UpdateAlbumIconCacheKeyFromSongs(CollectionItem *container, QList<CollectionItem*> &changed_containers) {
+
+  if (container->album_icon_cache_key.isEmpty()) return;
+
+  // The container keeps its album thumbnail while one of its songs is still of that album and disc, otherwise it's from the first song, so another disc's cover is not cached for the album and disc of the container.
+  QString first_album_icon_cache_key;
+  QList<CollectionItem*> items = container->children;
+  while (!items.isEmpty()) {
+    const CollectionItem *item = items.takeFirst();
+    if (item->type != CollectionItem::Type::Song) {
+      items << item->children;
+      continue;
+    }
+    const QString album_icon_cache_key = AlbumIconPixmapCacheKey(backend_->source(), item->metadata);
+    if (album_icon_cache_key == container->album_icon_cache_key) return;
+    if (first_album_icon_cache_key.isEmpty()) {
+      first_album_icon_cache_key = album_icon_cache_key;
+    }
+  }
+
+  if (first_album_icon_cache_key.isEmpty()) return;
+
+  container->album_icon_cache_key = first_album_icon_cache_key;
+  if (!changed_containers.contains(container)) {
+    changed_containers << container;
+  }
 
 }
 
@@ -1075,6 +1126,9 @@ CollectionItem *CollectionModel::CreateContainerItem(const GroupBy group_by, con
     item->sort_text.prepend(divider_key + QLatin1Char(' '));
   }
   item->divider_key = divider_key;
+  if (IsAlbumGroupBy(group_by)) {
+    item->album_icon_cache_key = AlbumIconPixmapCacheKey(backend_->source(), song);
+  }
 
   container_nodes_[container_level].insert(item->container_key, item);
 
@@ -1207,9 +1261,15 @@ void CollectionModel::LoadSongsFromSqlAsyncFinished() {
 
 }
 
-QString CollectionModel::AlbumIconPixmapCacheKey(const CollectionItem *item) const {
+QString CollectionModel::AlbumIconPixmapCacheKey(const Song::Source source, const Song &song) {
 
-  return Song::TextForSource(backend_->source()) + QLatin1Char('/') + item->container_key;
+  // The parts are percent encoded, so they're separated by the slashes.
+  // Only the album and the disc are used, not the grouping, and the album artist of the songs of a compilation without an album artist is the artist of each song, so compilations have no album artist in the key.
+  QStringList parts = QStringList() << Song::TextForSource(source) << (song.is_compilation() ? u"compilation"_s : u"album"_s);
+  for (const QString &part : {song.is_compilation() ? QString() : song.effective_albumartist(), song.album(), song.album_id(), song.disc() > 0 ? QString::number(song.disc()) : QString()}) {
+    parts << QString::fromLatin1(QUrl::toPercentEncoding(part));
+  }
+  return parts.join(QLatin1Char('/'));
 
 }
 
@@ -1219,24 +1279,30 @@ QUrl CollectionModel::AlbumIconPixmapDiskCacheKey(const QString &cache_key) {
 
 }
 
-void CollectionModel::ClearItemPixmapCache(CollectionItem *item) {
+void CollectionModel::RemoveAlbumIconFromCache(const QString &cache_key) {
 
-  // Remove from pixmap cache
-  const QString cache_key = AlbumIconPixmapCacheKey(item);
+  if (cache_key.isEmpty()) return;
+
   QPixmapCache::remove(cache_key);
+  pixmap_cache_keys_.remove(cache_key);
   if (use_disk_cache_ && icon_disk_cache_) icon_disk_cache_->remove(AlbumIconPixmapDiskCacheKey(cache_key));
-  if (pending_cache_keys_.contains(cache_key)) {
-    pending_cache_keys_.remove(cache_key);
+
+  // A thumbnail being loaded is of the old cover, it's not cached, and the containers waiting for it load it again.
+  for (QMap<quint64, PendingArt>::iterator it = pending_art_.begin(); it != pending_art_.end(); ++it) {
+    if (it.value().cache_key == cache_key) {
+      it.value().stale = true;
+    }
   }
 
-  // Remove from pending art loading
-  for (QMap<quint64, ItemAndCacheKey>::iterator it = pending_art_.begin(); it != pending_art_.end();) {
-    if (it.value().first == item) {
-      it = pending_art_.erase(it);
-    }
-    else {
-      ++it;
-    }
+}
+
+void CollectionModel::ClearItemPixmapCache(CollectionItem *item) {
+
+  RemoveAlbumIconFromCache(item->album_icon_cache_key);
+
+  // The item could be deleted, so it's no longer waiting for a thumbnail.
+  for (QHash<QString, QList<CollectionItem*>>::iterator it = pending_cache_keys_.begin(); it != pending_cache_keys_.end(); ++it) {
+    it.value().removeAll(item);
   }
 
 }
@@ -1251,7 +1317,12 @@ void CollectionModel::AddAlbumParents(const CollectionItem *item, QList<Collecti
 
 }
 
-void CollectionModel::ClearAlbumIcons(const QList<CollectionItem*> &album_parents) {
+void CollectionModel::ClearAlbumIcons(const QList<CollectionItem*> &album_parents, const QSet<QString> &song_cache_keys) {
+
+  // The thumbnails of the songs are removed too, the album containers of other groupings can have the key of another song of the album.
+  for (const QString &cache_key : song_cache_keys) {
+    RemoveAlbumIconFromCache(cache_key);
+  }
 
   for (CollectionItem *item : album_parents) {
     ClearItemPixmapCache(item);
@@ -1267,11 +1338,16 @@ void CollectionModel::AlbumArtChanged(const SongList &songs) {
 
   // The songs still have the same cover when an embedded cover was replaced, or a cover file was overwritten, then the icons of their albums are not cleared when the songs are updated.
   QList<CollectionItem*> album_parents;
+  QSet<QString> song_cache_keys;
   for (const Song &song : songs) {
+    song_cache_keys << AlbumIconPixmapCacheKey(backend_->source(), song);
     const CollectionItem *item = song_nodes_.value(song.id());
-    if (item) AddAlbumParents(item, album_parents);
+    if (item) {
+      AddAlbumParents(item, album_parents);
+      song_cache_keys << AlbumIconPixmapCacheKey(backend_->source(), item->metadata);
+    }
   }
-  ClearAlbumIcons(album_parents);
+  ClearAlbumIcons(album_parents, song_cache_keys);
 
 }
 
@@ -1281,7 +1357,8 @@ QVariant CollectionModel::AlbumIcon(CollectionItem *item) {
 
   // Check the cache for a pixmap we already loaded.
   // The thumbnails have the size for the device pixel ratio, a thumbnail for another device pixel ratio is loaded again and replaced, so there is only one thumbnail for each album, which is removed when the cover changes.
-  const QString cache_key = AlbumIconPixmapCacheKey(item);
+  const QString cache_key = item->album_icon_cache_key;
+  if (cache_key.isEmpty()) return NoCoverPixmap();
   const qreal device_pixel_ratio = qGuiApp->devicePixelRatio();
 
   QPixmap cached_pixmap;
@@ -1298,26 +1375,31 @@ QVariant CollectionModel::AlbumIcon(CollectionItem *item) {
       if (cached_image.load(&*disk_cache_img, "XPM") && cached_image.width() == static_cast<int>(kPrettyCoverSize * device_pixel_ratio)) {
         cached_image.setDevicePixelRatio(device_pixel_ratio);
         QPixmapCache::insert(cache_key, QPixmap::fromImage(cached_image));
+        pixmap_cache_keys_.insert(cache_key);
         return QPixmap::fromImage(cached_image);
       }
     }
   }
 
   // Maybe we're loading a pixmap already?
+  // The thumbnail is being loaded for another container with the same album, like another disc.
   if (pending_cache_keys_.contains(cache_key)) {
+    QList<CollectionItem*> &waiting_items = pending_cache_keys_[cache_key];
+    if (!waiting_items.contains(item)) waiting_items << item;
     return NoCoverPixmap();
   }
 
-  // No art is cached and we're not loading it already.  Load art for the first song in the album.
+  // No art is cached and we're not loading it already.  Load art for the first song of the album of the thumbnail, a container can have songs of several albums, like when grouping by album only.
   const SongList songs = GetChildSongs(item);
   if (!songs.isEmpty()) {
+    const SongList::const_iterator album_song = std::find_if(songs.cbegin(), songs.cend(), [this, &cache_key](const Song &song) { return AlbumIconPixmapCacheKey(backend_->source(), song) == cache_key; });
     AlbumCoverLoaderOptions cover_loader_options(AlbumCoverLoaderOptions::Option::ScaledImage | AlbumCoverLoaderOptions::Option::PadScaledImage);
     cover_loader_options.desired_scaled_size = QSize(kPrettyCoverSize, kPrettyCoverSize);
     cover_loader_options.device_pixel_ratio = device_pixel_ratio;
     cover_loader_options.types = cover_types_;
-    const quint64 id = albumcover_loader_->LoadImageAsync(cover_loader_options, songs.first());
-    pending_art_[id] = ItemAndCacheKey(item, cache_key);
-    pending_cache_keys_.insert(cache_key);
+    const quint64 id = albumcover_loader_->LoadImageAsync(cover_loader_options, album_song == songs.cend() ? songs.first() : *album_song);
+    pending_art_[id] = PendingArt{cache_key, false};
+    pending_cache_keys_.insert(cache_key, QList<CollectionItem*>() << item);
   }
 
   return NoCoverPixmap();
@@ -1346,23 +1428,27 @@ void CollectionModel::AlbumCoverLoaded(const quint64 id, const AlbumCoverLoaderR
 
   if (!pending_art_.contains(id)) return;
 
-  ItemAndCacheKey item_and_cache_key = pending_art_.take(id);
-  CollectionItem *item = item_and_cache_key.first;
-  if (!item) return;
+  const PendingArt pending_art = pending_art_.take(id);
+  const QString &cache_key = pending_art.cache_key;
+  const QList<CollectionItem*> items = pending_cache_keys_.take(cache_key);
 
-  const QString &cache_key = item_and_cache_key.second;
-
-  pending_cache_keys_.remove(cache_key);
+  // The thumbnail of a cover which changed while it was loaded is not cached, the containers load it again when they're informed.
+  if (pending_art.stale) {
+    AlbumIconsLoaded(items);
+    return;
+  }
 
   // Insert this image in the cache.
   if (!result.success || result.image_scaled.isNull() || result.type == AlbumCoverLoaderResult::Type::Unset) {
     // Set the no_cover image so we don't continually try to load art.
     QPixmapCache::insert(cache_key, NoCoverPixmap());
+    pixmap_cache_keys_.insert(cache_key);
   }
   else {
     QPixmap image_pixmap;
     image_pixmap = QPixmap::fromImage(result.image_scaled);
     QPixmapCache::insert(cache_key, image_pixmap);
+    pixmap_cache_keys_.insert(cache_key);
   }
 
   // Save a valid cover in the disk cache, it replaces a thumbnail for another device pixel ratio.
@@ -1381,10 +1467,16 @@ void CollectionModel::AlbumCoverLoaded(const quint64 id, const AlbumCoverLoaderR
     }
   }
 
-  const QModelIndex idx = ItemToIndex(item);
-  if (!idx.isValid()) return;
+  AlbumIconsLoaded(items);
 
-  Q_EMIT dataChanged(idx, idx);
+}
+
+void CollectionModel::AlbumIconsLoaded(const QList<CollectionItem*> &items) {
+
+  for (CollectionItem *item : items) {
+    const QModelIndex idx = ItemToIndex(item);
+    if (idx.isValid()) Q_EMIT dataChanged(idx, idx);
+  }
 
 }
 
@@ -1987,7 +2079,26 @@ void CollectionModel::TotalAlbumCountUpdatedSlot(const int count) {
 void CollectionModel::ClearIconDiskCache() {
 
   if (icon_disk_cache_) icon_disk_cache_->clear();
-  QPixmapCache::clear();
+
+  for (const QString &cache_key : std::as_const(pixmap_cache_keys_)) {
+    QPixmapCache::remove(cache_key);
+  }
+  pixmap_cache_keys_.clear();
+
+  // The thumbnails being loaded are not cached, the containers waiting for them load them again.
+  for (QMap<quint64, PendingArt>::iterator it = pending_art_.begin(); it != pending_art_.end(); ++it) {
+    it.value().stale = true;
+  }
+
+  if (bulk_mode_) return;
+
+  for (const QMap<QString, CollectionItem*> &containers : container_nodes_) {
+    for (CollectionItem *container : containers) {
+      if (container->album_icon_cache_key.isEmpty()) continue;
+      const QModelIndex idx = ItemToIndex(container);
+      if (idx.isValid()) Q_EMIT dataChanged(idx, idx);
+    }
+  }
 
 }
 
