@@ -55,6 +55,7 @@
 #endif
 #include "utilities/strutils.h"
 #include "utilities/urlpolicy.h"
+#include "utilities/urlutils.h"
 
 #include "engine/enginebase.h"
 #include "engine/gstengine.h"
@@ -65,6 +66,7 @@
 #include "playlist/playlistitem.h"
 #include "playlist/playlistmanager.h"
 #include "playlist/playlistsequence.h"
+#include "queue/queue.h"
 #include "equalizer/equalizer.h"
 #include "analyzer/analyzercontainer.h"
 
@@ -110,7 +112,10 @@ Player::Player(const SharedPtr<TaskManager> task_manager, const SharedPtr<UrlHan
       volume_increment_(5),
       play_offset_nanosec_(0),
       play_end_sec_(0),
-      playing_start_position_(-1) {
+      playing_start_position_(-1),
+      next_item_change_(EngineBase::TrackChangeType::First),
+      next_item_autoscroll_(Playlist::AutoScroll::Maybe),
+      next_item_pause_(false) {
 
   setObjectName(QLatin1String(QObject::metaObject()->className()));
 
@@ -120,6 +125,15 @@ Player::Player(const SharedPtr<TaskManager> task_manager, const SharedPtr<UrlHan
 
   QObject::connect(&*url_handlers, &UrlHandlers::Registered, this, &Player::UrlHandlerRegistered);
   QObject::connect(&*url_handlers, &UrlHandlers::UnRegistered, this, &Player::UrlHandlerUnregistered);
+  QObject::connect(&*playlist_manager, &PlaylistManager::CurrentItemReplaced, this, &Player::CurrentItemReplaced);
+
+}
+
+void Player::CurrentItemReplaced(PlaylistItemPtr old_item, PlaylistItemPtr new_item) {
+
+  if (current_item_ && current_item_ == old_item) {
+    current_item_ = new_item;
+  }
 
 }
 
@@ -137,6 +151,7 @@ void Player::Init() {
   QObject::connect(&*engine_, &EngineBase::InvalidSongRequested, this, &Player::InvalidSongRequested);
   QObject::connect(&*engine_, &EngineBase::StateChanged, this, &Player::EngineStateChanged);
   QObject::connect(&*engine_, &EngineBase::TrackAboutToEnd, this, &Player::TrackAboutToEnd);
+  QObject::connect(&*engine_, &EngineBase::AutoCrossfadeDue, this, &Player::AutoCrossfadeDue);
   QObject::connect(&*engine_, &EngineBase::TrackEnded, this, &Player::TrackEnded);
   QObject::connect(&*engine_, &EngineBase::MetaData, this, &Player::EngineMetadataReceived);
   QObject::connect(&*engine_, &EngineBase::VolumeChanged, this, &Player::SetVolumeFromEngine);
@@ -221,15 +236,24 @@ void Player::SaveVolume() {
 
 void Player::SavePlaybackStatus() {
 
+  // Playback is resumed with the last played song of the playlist, which is another song when the playlist of the playing song was closed, or the playing song was removed from it.
+  const Playlist *active_playlist = playlist_manager_->active();
+  const int last_played_row = active_playlist->last_played_row();
+  const bool playing_last_played = current_item_ && last_played_row != -1 && active_playlist->item_at(last_played_row)->uuid() == current_item_->uuid();
+
+  // While the URL of the current track is loading, the engine still has the state of the previous track, or nothing when playback is resumed at startup.
+  const EngineBase::State playback_state = is_current_track_loading() ? PlaybackState() : GetState();
+
   Settings s;
 
   s.beginGroup(kSettingsGroup);
-  s.setValue(kPlaybackState, static_cast<int>(GetState()));
-  if (GetState() == EngineBase::State::Playing || GetState() == EngineBase::State::Paused) {
-    s.setValue(kPlaybackPlaylist, playlist_manager_->active()->id());
-    s.setValue(kPlaybackPosition, engine_->position_nanosec() / kNsecPerSec);
+  if (playing_last_played && (playback_state == EngineBase::State::Playing || playback_state == EngineBase::State::Paused)) {
+    s.setValue(kPlaybackState, static_cast<int>(playback_state));
+    s.setValue(kPlaybackPlaylist, active_playlist->id());
+    s.setValue(kPlaybackPosition, PositionNanosec() / kNsecPerSec);
   }
   else {
+    s.setValue(kPlaybackState, static_cast<int>(EngineBase::State::Empty));
     s.setValue(kPlaybackPlaylist, -1);
     s.setValue(kPlaybackPosition, 0);
   }
@@ -261,6 +285,7 @@ void Player::PlaylistsLoaded() {
 
 }
 
+// Returns false when the playlist of the saved playback isn't open anymore.
 bool Player::ResumePlayback() {
 
   qLog(Debug) << "Resuming playback";
@@ -367,7 +392,7 @@ void Player::HandleLoadResult(const UrlHandler::LoadResult &result) {
 
     case UrlHandler::LoadResult::Type::NoMoreTracks:
       qLog(Debug) << "URL handler for" << result.media_url_ << "said no more tracks" << is_current;
-      if (is_current) NextItem(stream_change_type_, autoscroll_);
+      if (is_current) NextItem(stream_change_type_, autoscroll_, pause_);
       break;
 
     case UrlHandler::LoadResult::Type::TrackAvailable:{
@@ -376,7 +401,10 @@ void Player::HandleLoadResult(const UrlHandler::LoadResult &result) {
 
       Song song;
       if (is_current) song = current_item->EffectiveMetadata();
-      else if (is_next) song = next_item->EffectiveMetadata();
+      else if (is_next) {
+        song = next_item->EffectiveMetadata();
+        preloaded_item_ = next_item;
+      }
 
       // The stream URL comes from the reply of the service, check it like the URL of the song before it reaches the engine.
       if (!UrlPolicy::IsEngineUrlAllowed(result.stream_url_, song.source())) {
@@ -442,9 +470,9 @@ void Player::HandleLoadResult(const UrlHandler::LoadResult &result) {
         current_item_ = current_item;
         play_offset_nanosec_ = 0;
       }
-      else if (is_next && !current_item->EffectiveMetadata().is_module_music()) {
+      else if (is_next && !current_item->EffectiveMetadata().is_module_music() && !AutoCrossfadesTo(next_item)) {
         qLog(Debug) << "Preloading next song" << next_item->EffectiveMetadata().title() << Utilities::UrlForLog(result.stream_url_);
-        engine_->StartPreloading(next_item->OriginalUrl(), result.stream_url_, song.has_cue(), song.beginning_nanosec(), song.end_nanosec(), TlsVerification(result.media_url_));
+        engine_->StartPreloading(next_item->OriginalUrl(), result.stream_url_, song.has_cue(), song.beginning_nanosec(), song.end_nanosec(), song.ebur128_integrated_loudness_lufs(), TlsVerification(result.media_url_));
       }
 
       break;
@@ -463,6 +491,7 @@ void Player::HandleLoadResult(const UrlHandler::LoadResult &result) {
 
 void Player::Next() { NextInternal(EngineBase::TrackChangeType::Manual, Playlist::AutoScroll::Always); }
 
+// Called regularly with the position while playing.
 void Player::TrackPositionChanged(const int position) {
 
   // The engine plays the previous track while the current track is still loading, only count the current track.
@@ -491,18 +520,19 @@ void Player::TrackPositionChanged(const int position) {
 
 }
 
-void Player::NextInternal(const EngineBase::TrackChangeFlags change, const Playlist::AutoScroll autoscroll) {
+void Player::NextInternal(const EngineBase::TrackChangeFlags change, const Playlist::AutoScroll autoscroll, const bool pause) {
 
   pause_time_ = QDateTime();
   play_offset_nanosec_ = 0;
 
   if (HandleStopAfter(autoscroll)) return;
 
-  NextItem(change, autoscroll);
+  NextItem(change, autoscroll, pause);
 
 }
 
-void Player::NextItem(const EngineBase::TrackChangeFlags change, const Playlist::AutoScroll autoscroll) {
+// Play the next item on the playlist - disregarding radio stations like last.fm that might have more tracks.
+void Player::NextItem(const EngineBase::TrackChangeFlags change, const Playlist::AutoScroll autoscroll, const bool pause) {
 
   pause_time_ = QDateTime();
   play_offset_nanosec_ = 0;
@@ -510,7 +540,8 @@ void Player::NextItem(const EngineBase::TrackChangeFlags change, const Playlist:
   Playlist *active_playlist = playlist_manager_->active();
 
   // If we received too many errors in auto change, with repeat enabled, we stop
-  if (change & EngineBase::TrackChangeType::Auto) {
+  // The filter can have no matches, so without errors this doesn't apply, and queued tracks are only played once, so these can't loop.
+  if (change & EngineBase::TrackChangeType::Auto && nb_errors_received_ > 0 && active_playlist->queue()->is_empty()) {
     const PlaylistSequence::RepeatMode repeat_mode = active_playlist->RepeatMode();
     if (repeat_mode != PlaylistSequence::RepeatMode::Off) {
       if ((repeat_mode == PlaylistSequence::RepeatMode::Track && nb_errors_received_ >= 3) || (nb_errors_received_ >= playlist_manager_->active()->filter()->rowCount())) {
@@ -531,6 +562,16 @@ void Player::NextItem(const EngineBase::TrackChangeFlags change, const Playlist:
   const bool ignore_repeat_track = change & EngineBase::TrackChangeType::Manual;
 
   int i = active_playlist->next_row(ignore_repeat_track);
+  if (i == -1 && active_playlist->is_generating_dynamic_items()) {
+    // All the upcoming items were removed or played before more items were generated, so it's not the end of the playlist.
+    next_item_playlist_ = active_playlist;
+    next_item_change_ = change;
+    next_item_autoscroll_ = autoscroll;
+    next_item_pause_ = pause;
+    // The items are inserted right after the signal.
+    QObject::connect(active_playlist, &Playlist::DynamicItemsGenerated, this, &Player::DynamicItemsGenerated, static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::UniqueConnection));
+    return;
+  }
   if (i == -1) {
     playlist_manager_->active()->set_current_row(i);
     playlist_manager_->active()->reset_last_played();
@@ -539,12 +580,54 @@ void Player::NextItem(const EngineBase::TrackChangeFlags change, const Playlist:
     return;
   }
 
-  PlayAt(i, false, 0, change, autoscroll, false, true);
+  PlayAt(i, pause, 0, change, autoscroll, false, true);
+
+}
+
+// Plays the next track if NextItem() is waiting for items of a dynamic playlist.
+void Player::DynamicItemsGenerated() {
+
+  if (!next_item_playlist_) return;
+
+  const bool is_active = next_item_playlist_ == playlist_manager_->active();
+  next_item_playlist_.clear();
+  if (!is_active) return;
+
+  // Stops if there is still no next track, or waits again if more items are generated.
+  NextItem(next_item_change_, next_item_autoscroll_, next_item_pause_);
 
 }
 
 void Player::PlayPlaylist(const QString &playlist_name) {
   PlayPlaylistInternal(EngineBase::TrackChangeType::Manual, Playlist::AutoScroll::Always, playlist_name);
+}
+
+void Player::ActivatePlaylist(const int playlist_id) {
+
+  pause_time_ = QDateTime();
+  play_offset_nanosec_ = 0;
+
+  // An empty playlist doesn't set the current item, but it's still the requested playlist.
+  SkipResumePlayback();
+
+  playlist_manager_->SetActivePlaylist(playlist_id);
+  if (playlist_manager_->active()->rowCount() == 0) {
+    Stop();
+    return;
+  }
+
+  PlayActivePlaylist(EngineBase::TrackChangeType::Manual, Playlist::AutoScroll::Always);
+
+}
+
+void Player::PlayActivePlaylist(const EngineBase::TrackChangeFlags change, const Playlist::AutoScroll autoscroll) {
+
+  int i = playlist_manager_->active()->current_row();
+  if (i == -1) i = playlist_manager_->active()->last_played_row();
+  if (i == -1) i = 0;
+
+  PlayAt(i, false, 0, change, autoscroll, true);
+
 }
 
 void Player::PlayPlaylistInternal(const EngineBase::TrackChangeFlags change, const Playlist::AutoScroll autoscroll, const QString &playlist_name) {
@@ -571,26 +654,38 @@ void Player::PlayPlaylistInternal(const EngineBase::TrackChangeFlags change, con
 
   playlist_manager_->SetActivePlaylist(playlist->id());
   playlist_manager_->SetCurrentPlaylist(playlist->id());
-  if (playlist->rowCount() == 0) return;
+  if (playlist->rowCount() == 0) {
+    Stop();
+    return;
+  }
 
-  int i = playlist_manager_->active()->current_row();
-  if (i == -1) i = playlist_manager_->active()->last_played_row();
-  if (i == -1) i = 0;
-
-  PlayAt(i, false, 0, change, autoscroll, true);
+  PlayActivePlaylist(change, autoscroll);
 
 }
 
+// Returns true if we were supposed to stop after this track.
 bool Player::HandleStopAfter(const Playlist::AutoScroll autoscroll) {
 
+  // When stopped there is nothing to stop after, so Next plays the next track.
+  // After an error only the player has no item, and after removing the playing track only the playlist has no current row.
+  if (!current_item_ && playlist_manager_->active()->current_row() == -1) return false;
+
   if (playlist_manager_->active()->stop_after_current()) {
+    // Only the song which ended is unmarked, a row marked to stop after is kept for when it's played, also when the repeat mode stopped playback, or the playing song has no row.
+    const bool current_row_marked = playlist_manager_->active()->current_row() != -1 && playlist_manager_->active()->stop_after_playing_song();
+
     // Find what the next track would've been, and mark that one as current, so it plays next time the user presses Play.
     const int next_row = playlist_manager_->active()->next_row();
     if (next_row != -1) {
       playlist_manager_->active()->set_current_row(next_row, autoscroll, true);
     }
 
-    playlist_manager_->active()->StopAfter(-1);
+    if (current_row_marked) {
+      playlist_manager_->active()->StopAfter(-1);
+    }
+    else {
+      playlist_manager_->active()->SetStopAfterPlayingSong(false);
+    }
 
     Stop(true);
     return true;
@@ -600,6 +695,7 @@ bool Player::HandleStopAfter(const Playlist::AutoScroll autoscroll) {
 
 }
 
+// The track can end while it fades out to pause, playback was already paused then, so the next track starts paused.
 void Player::TrackEnded() {
 
   // It's the previous track which ended, the current track starts when it's loaded.
@@ -614,7 +710,7 @@ void Player::TrackEnded() {
 
   if (HandleStopAfter(Playlist::AutoScroll::Maybe)) return;
 
-  NextInternal(EngineBase::TrackChangeType::Auto, Playlist::AutoScroll::Maybe);
+  NextInternal(EngineBase::TrackChangeType::Auto, Playlist::AutoScroll::Maybe, last_state_ == EngineBase::State::Paused);
 
 }
 
@@ -658,6 +754,7 @@ void Player::PlayPause(const quint64 offset_nanosec, const Playlist::AutoScroll 
 
 }
 
+// Returns the state of the current track, also while its URL is loading, when the engine still has the state of the previous track.
 EngineBase::State Player::PlaybackState() const {
 
   if (current_track_loading_url_.isEmpty()) return engine_->state();
@@ -672,6 +769,12 @@ EngineBase::State Player::PlaybackState() const {
 
 }
 
+// Returns the position of the current track, also while its URL is loading, when the engine still has the position of the previous track, then it's the offset the track is going to start from.
+qint64 Player::PositionNanosec() const {
+  return is_current_track_loading() ? static_cast<qint64>(play_offset_nanosec_) : engine_->position_nanosec();
+}
+
+// Pauses or continues while the URL of the current track is loading, so the track starts paused or playing when it's loaded.
 void Player::PauseLoadingTrack() {
 
   // HandleLoadResult() uses this when the URL finished loading.
@@ -740,12 +843,17 @@ void Player::UnPause() {
 
 }
 
+// A track without a length, like radio, can't be seeked to the start, so the previous track is played instead of doing nothing.
+// A paused track stays paused when it's restarted, so the time it was paused is kept, UnPause() uses it to find out if the stream URL can be expired.
 void Player::RestartOrPrevious() {
 
-  pause_time_ = QDateTime();
   play_offset_nanosec_ = 0;
 
-  if (engine_->position_nanosec() < 8 * kNsecPerSec) {
+  // While the URL of another track is loading, it's the position of the track before it, and the track which is loading hasn't started yet.
+  // The playing track can also be loading again because its stream URL can be expired, then it starts from the beginning when it's loaded.
+  const bool other_track_loading = is_current_track_loading() && current_item_ && engine_->media_url() != current_item_->OriginalUrl();
+  const bool can_restart = is_current_track_loading() || engine_->length_nanosec() > 0;
+  if (other_track_loading || !can_restart || engine_->position_nanosec() < 8 * kNsecPerSec) {
     Previous();
     return;
   }
@@ -760,6 +868,7 @@ void Player::Stop(const bool stop_after) {
   play_requested_ = false;
 
   current_track_loading_url_.clear();
+  next_item_playlist_.clear();
 
   engine_->Stop(stop_after);
   playlist_manager_->active()->set_current_row(-1);
@@ -771,13 +880,23 @@ void Player::Stop(const bool stop_after) {
 }
 
 void Player::StopAfterCurrent() {
-  playlist_manager_->active()->StopAfter(playlist_manager_->active()->current_row());
+
+  Playlist *playlist = playlist_manager_->active();
+
+  // The playing song has no row when it was removed from the playlist, or its playlist was closed.
+  if (playlist->current_row() == -1 && current_item_) {
+    playlist->SetStopAfterPlayingSong(!playlist->stop_after_playing_song());
+    return;
+  }
+
+  playlist->StopAfter(playlist->current_row());
+
 }
 
 bool Player::PreviousWouldRestartTrack() const {
 
-  // Check if it has been over two seconds since previous button was pressed
-  return menu_previousmode_ == BehaviourSettings::PreviousBehaviour::Restart && last_pressed_previous_.isValid() && last_pressed_previous_.secsTo(QDateTime::currentDateTime()) >= 2;
+  // Check if it has been over two seconds since previous button was pressed, without a current track there is nothing to restart.
+  return menu_previousmode_ == BehaviourSettings::PreviousBehaviour::Restart && playlist_manager_->active()->current_row() != -1 && last_pressed_previous_.isValid() && last_pressed_previous_.secsTo(QDateTime::currentDateTime()) >= 2;
 
 }
 
@@ -791,23 +910,22 @@ void Player::PreviousItem(const EngineBase::TrackChangeFlags change) {
   const bool ignore_repeat_track = change & EngineBase::TrackChangeType::Manual;
 
   if (menu_previousmode_ == BehaviourSettings::PreviousBehaviour::Restart) {
-    // Check if it has been over two seconds since previous button was pressed
-    QDateTime now = QDateTime::currentDateTime();
-    if (last_pressed_previous_.isValid() && last_pressed_previous_.secsTo(now) >= 2) {
-      last_pressed_previous_ = now;
+    const bool restart_track = PreviousWouldRestartTrack();
+    last_pressed_previous_ = QDateTime::currentDateTime();
+    if (restart_track) {
       PlayAt(playlist_manager_->active()->current_row(), false, 0, change | EngineBase::TrackChangeType::Restart, Playlist::AutoScroll::Always, false, true);
       return;
     }
-    last_pressed_previous_ = now;
   }
 
   const int i = playlist_manager_->active()->take_previous_row(ignore_repeat_track);
-  playlist_manager_->active()->set_current_row(i, Playlist::AutoScroll::Always, false);
   if (i == -1) {
+    playlist_manager_->active()->set_current_row(i);
     Stop();
     return;
   }
 
+  // PlayAt() sets the current row, in a dynamic playlist this can move the track to another row, so the row can't be used after it's set.
   PlayAt(i, false, 0, change, Playlist::AutoScroll::Always, false);
 
 }
@@ -937,6 +1055,7 @@ void Player::PlayAt(const int index, const bool pause, const quint64 offset_nano
   play_offset_nanosec_ = offset_nanosec;
   playing_start_position_ = -1;
   current_track_loading_url_.clear();
+  next_item_playlist_.clear();
 
   // The user chose to play a track, errors of earlier tracks don't count anymore.
   if (change & EngineBase::TrackChangeType::Manual || change & EngineBase::TrackChangeType::First) {
@@ -987,9 +1106,11 @@ void Player::PlayAt(const int index, const bool pause, const quint64 offset_nano
   }
 
   // A stream URL from an earlier playback of the item can have expired, or contain credentials that are not valid anymore, load it with the URL handler again.
-  // An automatic track change plays the stream URL that was just preloaded.
+  // An automatic track change plays the stream URL that was just preloaded for this item.
+  const bool url_preloaded = change & EngineBase::TrackChangeType::Auto && current_item_ == preloaded_item_;
+  preloaded_item_.reset();
   QUrl url = current_item_->EffectiveUrl();
-  if (!(change & EngineBase::TrackChangeType::Auto) && current_item_->EffectiveMetadata().stream_url_can_expire() && url_handlers_->CanHandle(current_item_->OriginalUrl())) {
+  if (!url_preloaded && current_item_->EffectiveMetadata().stream_url_can_expire() && url_handlers_->CanHandle(current_item_->OriginalUrl())) {
     url = current_item_->OriginalUrl();
   }
 
@@ -1038,6 +1159,29 @@ void Player::CurrentMetadataChanged(const Song &metadata) {
 
 }
 
+// The position is passed when playing the track, since the engine still has the previous track when the new track is loaded asynchronously, so it can't be seeked yet.
+void Player::PlayTrackFromPosition(const int index, const quint64 seconds) {
+
+  Playlist *playlist = playlist_manager_->active();
+  if (!playlist->has_item_at(index)) {
+    qLog(Debug) << "Not playing index" << index << "which is not in the playlist";
+    return;
+  }
+
+  // Like when seeking, a track without a length can't be seeked, and the position is limited to the length before converting it to nanoseconds.
+  const PlaylistItemPtr item = playlist->item_at(index);
+  const qint64 length_nanosec = std::max<qint64>(0, item->EffectiveMetadata().length_nanosec());
+  const quint64 offset_nanosec = seconds > static_cast<quint64>(length_nanosec / kNsecPerSec) ? static_cast<quint64>(length_nanosec) : seconds * kNsecPerSec;
+
+  PlayAt(index, false, offset_nanosec, EngineBase::TrackChangeType::Manual, Playlist::AutoScroll::Maybe, true);
+
+  // The skipped part doesn't count as played, unless another track is played because this one failed.
+  if (offset_nanosec > 0 && current_item_ == item) {
+    playlist->UpdateScrobblePoint(static_cast<qint64>(offset_nanosec), length_nanosec);
+  }
+
+}
+
 void Player::SeekTo(const quint64 seconds) {
 
   const qint64 length_nanosec = engine_->length_nanosec();
@@ -1054,6 +1198,9 @@ void Player::SeekTo(const quint64 seconds) {
 
 void Player::SeekToNanosec(const quint64 nanosec) {
 
+  // While the URL of the current track is loading, the engine still has the previous track, seeking it would change the scrobble point of the current track.
+  if (is_current_track_loading()) return;
+
   const qint64 length_nanosec = engine_->length_nanosec();
 
   // If the length is 0 then either there is no song playing, or the song isn't seekable.
@@ -1065,7 +1212,8 @@ void Player::SeekToNanosec(const quint64 nanosec) {
   engine_->Seek(static_cast<quint64>(position_nanosec));
 
   qLog(Debug) << "Track seeked to" << position_nanosec << "ns - updating scrobble point";
-  playlist_manager_->active()->UpdateScrobblePoint(position_nanosec);
+  // The playing song is not in the active playlist when its playlist was closed.
+  playlist_manager_->active()->UpdateScrobblePoint(position_nanosec, current_item_ ? current_item_->EffectiveMetadata().length_nanosec() : length_nanosec);
 
   Q_EMIT Seeked(position_nanosec / 1000);
 
@@ -1150,6 +1298,7 @@ void Player::Pause() {
 
 }
 
+// Does nothing when a track is already playing, since a media key, headset or desktop control can send play then too.
 void Player::Play(const quint64 offset_nanosec) {
 
   if (!playlists_loaded_) {
@@ -1159,8 +1308,6 @@ void Player::Play(const quint64 offset_nanosec) {
 
   switch (PlaybackState()) {
     case EngineBase::State::Playing:
-      // The engine still plays the previous track while the current track is loading.
-      if (current_track_loading_url_.isEmpty()) SeekToNanosec(offset_nanosec);
       break;
     case EngineBase::State::Paused:
       UnPause();
@@ -1198,7 +1345,7 @@ void Player::TrackAboutToEnd() {
   // It's the previous track which is about to end, the current track starts when it's loaded.
   if (!current_track_loading_url_.isEmpty()) return;
 
-  // Playback stops when this track ended, so let it play to the end, without crossfading into the next track or preloading it.
+  // Playback stops when this track ended, so let it play to the end, without preloading the next track.
   if (playlist_manager_->active()->stop_after_current()) return;
 
   const bool has_next_row = playlist_manager_->active()->next_row() != -1;
@@ -1208,27 +1355,14 @@ void Player::TrackAboutToEnd() {
     next_item = playlist_manager_->active()->item_at(playlist_manager_->active()->next_row());
   }
 
-  if (engine_->is_autocrossfade_enabled()) {
-    // Crossfade is on, so just start playing the next track.  The current one will fade out, and the new one will fade in
-
-    // If the decoding failed, current_item_ will be null
-    if (!current_item_) return;
-
-    // But, if there's no next track, and we don't want to fade out, then do nothing and just let the track finish to completion.
-    if (!engine_->is_fadeout_enabled() && !has_next_row) return;
-
-    // If the next track is on the same album (or same cue file),
-    // and the user doesn't want to crossfade between tracks on the same album, then don't do this automatic crossfading.
-    if (engine_->crossfade_same_album() || !has_next_row || !next_item || !current_item_->EffectiveMetadata().IsOnSameAlbum(next_item->EffectiveMetadata())) {
-      TrackEnded();
-      return;
-    }
-  }
-
-  // Crossfade is off, so start preloading the next track, so we don't get a gap between songs.
+  // Start preloading the next track, so we don't get a gap between songs.
   if (!has_next_row || !next_item) return;
 
   QUrl url = next_item->EffectiveUrl();
+  // The stream URL can be from an earlier playback, or it was preloaded before other songs were queued in front of it, so it can have expired.
+  if (next_item != preloaded_item_ && next_item->EffectiveMetadata().stream_url_can_expire() && url_handlers_->CanHandle(next_item->OriginalUrl())) {
+    url = next_item->OriginalUrl();
+  }
   const Song::Source next_source = next_item->EffectiveMetadata().source();
 
   // Get the actual track URL rather than the stream URL.
@@ -1259,6 +1393,7 @@ void Player::TrackAboutToEnd() {
         Song song = next_item->EffectiveMetadata();
         song.set_stream_url(url);
         next_item->SetStreamMetadata(song);
+        preloaded_item_ = next_item;
         break;
     }
   }
@@ -1275,7 +1410,44 @@ void Player::TrackAboutToEnd() {
     return;
   }
 
-  engine_->StartPreloading(next_item->OriginalUrl(), url, next_item->EffectiveMetadata().has_cue(), next_item->effective_beginning_nanosec(), next_item->effective_end_nanosec(), TlsVerification(next_item->OriginalUrl()));
+  // The next track is started with a new pipeline when crossfading, so only the URL is loaded in advance.
+  if (AutoCrossfadesTo(next_item)) return;
+
+  engine_->StartPreloading(next_item->OriginalUrl(), url, next_item->EffectiveMetadata().has_cue(), next_item->effective_beginning_nanosec(), next_item->effective_end_nanosec(), next_item->EffectiveMetadata().ebur128_integrated_loudness_lufs(), TlsVerification(next_item->OriginalUrl()));
+
+}
+
+// The current track fades out, and the next one fades in.
+void Player::AutoCrossfadeDue() {
+
+  // It's the previous track which is about to end, the current track starts when it's loaded.
+  if (!current_track_loading_url_.isEmpty()) return;
+
+  // Playback stops when this track ended, so let it play to the end, without crossfading into the next track.
+  if (playlist_manager_->active()->stop_after_current()) return;
+
+  // If the decoding failed, current_item_ will be null
+  if (!current_item_) return;
+
+  const int next_row = playlist_manager_->active()->next_row();
+  if (next_row == -1) {
+    // If there's no next track, and we don't want to fade out, then do nothing and just let the track finish to completion.
+    if (engine_->is_fadeout_enabled()) TrackEnded();
+    return;
+  }
+
+  if (AutoCrossfadesTo(playlist_manager_->active()->item_at(next_row))) {
+    TrackEnded();
+  }
+
+}
+
+// If the next track is on the same album (or same cue file), and the user doesn't want to crossfade between tracks on the same album, then it's not crossfaded automatically.
+bool Player::AutoCrossfadesTo(const PlaylistItemPtr &next_item) const {
+
+  if (!engine_->is_autocrossfade_enabled() || !current_item_ || !next_item) return false;
+
+  return engine_->crossfade_same_album() || !current_item_->EffectiveMetadata().IsOnSameAlbum(next_item->EffectiveMetadata());
 
 }
 

@@ -55,6 +55,7 @@ class MusicbrainzCoverProvider : public JsonCoverProvider {
     QString album;
   };
 
+  static QString EscapeSearchText(const QString &text);
   void SendSearchRequest(const SearchRequest &request);
   JsonObjectResult ParseJsonObject(QNetworkReply *reply);
   void Error(const QString &error, const QVariant &debug = QVariant()) override;
@@ -62,7 +63,6 @@ class MusicbrainzCoverProvider : public JsonCoverProvider {
  private:
   QTimer *timer_flush_requests_;
   QQueue<SearchRequest> queue_search_requests_;
-  // The searches which are not finished or canceled.
   QSet<int> searches_;
 };
 

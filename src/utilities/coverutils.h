@@ -31,21 +31,18 @@
 class CoverUtils {
 
  public:
-  static QByteArray Sha1CoverHash(const QString &artist, const QString &album);
-  static QByteArray Sha1CoverHashWithoutSeparator(const QString &artist, const QString &album);
-  // Returns a filename of the artist and album, without path separators, and with only characters which are valid on FAT file systems.
+  static QByteArray Sha1CoverHash(const QString &artist, const QString &album, const int disc);
   static QString AlbumCoverFilename(const QString &artist, const QString &album, const QString &extension);
-  // Returns the ID unchanged if it is safe to use in a filename, otherwise a hash of it, for IDs from streaming servers.
   static QString FilenameFromId(const QString &id);
-  static QString CoverFilenameFromSource(const Song::Source source, const QUrl &cover_url, const QString &artist, const QString &album, const QString &album_id, const QString &extension);
-  static QString CoverFilePath(const CoverOptions &options, const Song::Source source, const QString &artist, const QString &album, const QString &album_id, const QString &album_dir, const QUrl &cover_url, const QString &extension = QString());
+  static QString CoverFilenameFromSource(const Song::Source source, const QUrl &cover_url, const QString &artist, const QString &album, const int disc, const QString &album_id, const QString &extension);
+  static QString CoverFilePath(const CoverOptions &options, const Song::Source source, const QString &artist, const QString &album, const int disc, const QString &album_id, const QString &album_dir, const QUrl &cover_url, const QString &extension = QString());
   // Whether an image in the directory of a song is named like an album cover (cover, front, folder, albumart, album or one of the given patterns), and not like a back cover.
   static bool IsAlbumCoverImageFilename(const QString &filename, const QStringList &patterns = QStringList());
   // Whether only images named like an album cover are used as automatic covers, the "automatic_strict" covers setting.
   static bool AutomaticCoverStrict();
 
  private:
-  // Returns the cover pattern with the variables replaced, CoverFilePath() makes a filename of it, and adds the extension.
+  static QString ShortenFilename(const QString &filename);
   static QString CoverFilenameFromVariable(const CoverOptions &options, const QString &artist, QString album);
 };
 

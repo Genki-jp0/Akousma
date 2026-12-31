@@ -211,6 +211,9 @@ static void MessageHandler(QtMsgType type, const QMessageLogContext &message_log
     case QtWarningMsg:
       level = Level_Warning;
       break;
+    case QtInfoMsg:
+      level = Level_Info;
+      break;
     case QtDebugMsg:
     default:
       level = Level_Debug;
@@ -220,7 +223,7 @@ static void MessageHandler(QtMsgType type, const QMessageLogContext &message_log
   const QStringList lines = message.split(u'\n');
   for (const QString &line : lines) {
     BufferedDebug d = CreateLogger<BufferedDebug>(level, u"unknown"_s, -1, nullptr);
-    d << line.toLocal8Bit().constData();
+    d << line.toUtf8().constData();
     if (d.buf_) {
       d.buf_->close();
       WriteLine(type, d.buf_->buffer().constData());

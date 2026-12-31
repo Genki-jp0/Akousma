@@ -76,6 +76,8 @@ class LastFMScrobbler : public ScrobblerService {
   void ClearPlaying() override;
   void Scrobble(const Song &song) override;
   void Love() override;
+  bool love_supported() const override { return true; }
+  void UpdateNowPlayingMetadata(const Song &song) override;
   void Start(const bool initial = false) override;
   void Stop() override;
 
@@ -91,12 +93,13 @@ class LastFMScrobbler : public ScrobblerService {
   void UpdateNowPlayingRequestFinished(QNetworkReply *reply);
   void ScrobbleRequestFinished(QNetworkReply *reply, ScrobblerCacheItemPtrList cache_items);
   void SingleScrobbleRequestFinished(QNetworkReply *reply, ScrobblerCacheItemPtr cache_item);
-  void LoveRequestFinished(QNetworkReply *reply);
+  void LoveRequestFinished(QNetworkReply *reply, const Song &song);
   void ReadSessionKeyFinished();
   void MigrateSessionKeyFinished();
   void SaveSessionKeyFinished();
 
  private:
+  bool LoveReplySucceeded(QNetworkReply *reply);
   enum class ScrobbleErrorCode {
     NoError = 1,
     InvalidService = 2,

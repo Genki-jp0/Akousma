@@ -56,6 +56,8 @@ void MoodbarController::ReloadSettings() {
 
 }
 
+// Starts or stops generating the current song's moodbar for the seekbar.
+// Driven by MoodbarProxyStyle::MoodbarShow when the seekbar mode changes.
 void MoodbarController::SetEnabled(const bool enabled) {
 
   if (enabled == enabled_) return;
@@ -67,6 +69,7 @@ void MoodbarController::SetEnabled(const bool enabled) {
 
 }
 
+// Called by both SetEnabled() and ReloadSettings() so the "generate vs clear vs no-op" decision lives in one place.
 void MoodbarController::ApplyEnabledTransition(const bool was_enabled) {
 
   if (enabled_ && !was_enabled) {

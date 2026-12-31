@@ -2,6 +2,7 @@
    Strawberry Music Player
    This file was part of Clementine.
    Copyright 2010, David Sansome <me@davidsansome.com>
+   Copyright 2018-2026, Jonas Kvinge <jonas@jkvinge.net>
 
    Strawberry is free software: you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -25,7 +26,6 @@
 #include <QWidget>
 #include <QList>
 #include <QString>
-#include <QPoint>
 #include <QMenu>
 #include <QAction>
 #include <QActionGroup>
@@ -60,19 +60,19 @@ class AnalyzerContainer : public QWidget {
   void wheelEvent(QWheelEvent *e) override;
 
  private Q_SLOTS:
-  // Returns false when the analyzer couldn't be created, the current analyzer is kept then.
   bool ChangeAnalyzer(const int id);
   void ChangeFramerate(int new_framerate);
   void ChooseCustomFramerate();
   void EnableVsync();
   void TrackScreen();
   void DisableAnalyzer();
-  void ShowPopupMenu();
+  void ScalingChanged(const bool scaling);
 
  private:
   void Load();
   void Save();
   void SaveFramerate();
+  void SaveScaling();
   template<typename T>
   void AddAnalyzerType();
   void AddFramerate(const QString &name, const int framerate);
@@ -85,6 +85,7 @@ class AnalyzerContainer : public QWidget {
  private:
   int current_framerate_;  // fps, the fixed framerate that is used when vsync is off
   bool vsync_;             // follow the refresh rate of the monitor
+  bool scaling_;
   QMenu *context_menu_;
   QMenu *context_menu_framerate_;
   QAction *vsync_action_;
@@ -98,10 +99,7 @@ class AnalyzerContainer : public QWidget {
   QList<int> framerate_list_;
   QList<QAction*> actions_;
   QAction *disable_action_;
-
-  QTimer *double_click_timer_;
-  QPoint last_click_pos_;
-  bool ignore_next_click_;
+  QAction *scaling_action_;
 
   AnalyzerBase *current_analyzer_;
   SharedPtr<EngineBase> engine_;

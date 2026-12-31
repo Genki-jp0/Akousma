@@ -77,6 +77,7 @@ bool IsDataFile(const QString &file_type) {
 CueParser::CueParser(const SharedPtr<TaggerClient> tagger_client, const SharedPtr<CollectionBackendInterface> collection_backend, QObject *parent)
     : ParserBase(tagger_client, collection_backend, parent) {}
 
+// Parses the tracks of the CUE sheet, without reading the media files.
 QList<CueParser::CueEntry> CueParser::ParseEntries(QIODevice *device, const QDir &dir) {
 
   // Cue files are often not in UTF-8, for example windows-1251 for Cyrillic text.
@@ -121,7 +122,7 @@ QList<CueParser::CueEntry> CueParser::ParseEntries(QIODevice *device, const QDir
           file.clear();
         }
         else {
-          file = QDir::isAbsolutePath(line_value) ? line_value : dir.absoluteFilePath(line_value);
+          file = AbsoluteFilename(line_value, dir);
         }
         if (splitted.size() > 2) {
           file_type = splitted[2];
@@ -276,7 +277,7 @@ QList<CueParser::CueEntry> CueParser::ParseEntries(QIODevice *device, const QDir
         // A track without INDEX 01 can continue in the new file, which is known when an INDEX follows.
         if (!index_01) {
           has_pending_file = true;
-          pending_file = QDir::isAbsolutePath(line_value) ? line_value : dir.absoluteFilePath(line_value);
+          pending_file = AbsoluteFilename(line_value, dir);
           pending_file_type = splitted.size() > 2 ? splitted[2] : QString();
           continue;
         }
@@ -296,6 +297,7 @@ QList<CueParser::CueEntry> CueParser::ParseEntries(QIODevice *device, const QDir
 
 }
 
+// Returns true when the indices of the track are valid, so Load() can return a song for it.
 bool CueParser::EntryHasValidIndices(const QList<CueEntry> &entries, const qsizetype i) {
 
   // Like in Load(), the last track of a media file only needs a valid beginning, the other tracks also need the beginning of the next track as their end.
@@ -375,6 +377,7 @@ ParserBase::LoadResult CueParser::Load(QIODevice *device, const QString &playlis
   return ret;
 }
 
+// Returns the local filenames of the audio media files in the CUE sheet which have tracks, without reading the media files, which is much faster than loading the songs.
 QStringList CueParser::MediaFiles(QIODevice *device, const QDir &dir) const {
 
   // Only media files with a track which Load() can return a song for, using the same parsing and index validation, so a CUE sheet without valid tracks for a media file doesn't claim it.
@@ -393,6 +396,7 @@ QStringList CueParser::MediaFiles(QIODevice *device, const QDir &dir) const {
 
 }
 
+// Returns the songs of each media file in the CUE sheet, a CUE sheet can have several FILE sections, mapped by the local filename of the media file.
 QMap<QString, SongList> CueParser::LoadByFile(QIODevice *device, const QString &playlist_path, const QDir &dir, const bool collection_lookup) const {
 
   QMap<QString, SongList> songs_by_file;

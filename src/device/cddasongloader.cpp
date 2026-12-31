@@ -44,7 +44,7 @@
 #include "cddaurl.h"
 #include "includes/shared_ptr.h"
 #include "core/logging.h"
-#include "utilities/cddautils.h"
+#include "utilities/urlutils.h"
 #include "core/networkaccessmanager.h"
 #include "constants/timeconstants.h"
 

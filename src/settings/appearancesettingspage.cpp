@@ -740,6 +740,7 @@ void AppearanceSettingsPage::DarkModeToggled(const bool checked) {
 
 }
 
+// Human-readable label for a palette color role.
 QString AppearanceSettingsPage::ColorRoleLabel(const QPalette::ColorRole color_role) {
 
   switch (color_role) {
@@ -759,6 +760,7 @@ QString AppearanceSettingsPage::ColorRoleLabel(const QPalette::ColorRole color_r
 
 }
 
+// Create a color selector button for each palette role in the custom colors layout.
 void AppearanceSettingsPage::CreateColorSelectors() {
 
   QFormLayout *layout = ui_->layout_custom_colors;
@@ -791,6 +793,7 @@ void AppearanceSettingsPage::SelectColor(const QPalette::ColorRole role) {
 
 }
 
+// Apply current_colors_ to the application palette (live preview).
 void AppearanceSettingsPage::ApplyCustomColors() {
   Appearance::SetCustomPaletteColors(current_colors_);
 }

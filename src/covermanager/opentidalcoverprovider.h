@@ -75,13 +75,13 @@ class OpenTidalCoverProvider : public JsonCoverProvider {
 
   class SearchRequest {
    public:
-    explicit SearchRequest(const int _id, const QString &_artist, const QString &_album, const QString &_title) : id(_id), artist(_artist), album(_album), title(_title), retried(false), finished(false) {}
+    explicit SearchRequest(const int _id, const QString &_artist, const QString &_album, const QString &_title) : id(_id), artist(_artist), album(_album), title(_title), albumcover_requests_sent(0), retried(false), finished(false) {}
     int id;
     QString artist;
     QString album;
     QString title;
     QList<AlbumCoverRequestPtr> albumcover_requests;
-    CoverProviderSearchResults results;
+    int albumcover_requests_sent;
     bool retried;
     bool finished;
   };
@@ -116,10 +116,10 @@ class OpenTidalCoverProvider : public JsonCoverProvider {
   void LoginCheck();
   void Login();
   JsonObjectResult ParseJsonObject(QNetworkReply *reply);
-  // Returns true if a failed request should be sent again with a new access token, retried is set so it's only done once for each request.
   bool RetryWithNewAccessToken(const QNetworkReply *reply, bool &retried) const;
   void SendSearchRequest(SearchRequestPtr request);
   void AddAlbumCoverRequest(SearchRequestPtr search_request, const QString &album_id, const QString &album_title);
+  QueuedAlbumCoverRequestPtr TakeNextAlbumCoverRequest();
   void SendAlbumCoverRequest(SearchRequestPtr search_request, AlbumCoverRequestPtr albumcover_request);
   void AddArtworkRequest(SearchRequestPtr search_request, AlbumCoverRequestPtr albumcover_request, const QString &artwork_id);
   void SendArtworkRequest(SearchRequestPtr search_request, AlbumCoverRequestPtr albumcover_request, ArtworkRequestPtr artwork_request);

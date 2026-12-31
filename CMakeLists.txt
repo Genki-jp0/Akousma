@@ -573,9 +573,11 @@ set(SOURCES
   src/core/jsonbaserequest.cpp
   src/core/oauthenticator.cpp
   src/core/appearance.cpp
+  src/core/treesortfilterproxymodel.cpp
 
   src/utilities/strutils.cpp
   src/utilities/urlpolicy.cpp
+  src/utilities/urlutils.cpp
   src/utilities/envutils.cpp
   src/utilities/colorutils.cpp
   src/utilities/credentialsutils.cpp
@@ -584,11 +586,11 @@ set(SOURCES
   src/utilities/imageutils.cpp
   src/utilities/macaddrutils.cpp
   src/utilities/mimeutils.cpp
+  src/utilities/modelutils.cpp
   src/utilities/randutils.cpp
   src/utilities/threadutils.cpp
   src/utilities/timeutils.cpp
   src/utilities/lrcutils.cpp
-  src/utilities/cddautils.cpp
   src/utilities/transliterate.cpp
   src/utilities/xmlutils.cpp
   src/utilities/filemanagerutils.cpp
@@ -678,17 +680,21 @@ set(SOURCES
   src/engine/gstengine.cpp
   src/engine/streammetadataparser.cpp
   src/engine/gstenginepipeline.cpp
+  src/engine/gstseekutils.cpp
   src/engine/gstbusmessageevent.cpp
 
   src/analyzer/fht.cpp
   src/analyzer/analyzerbase.cpp
   src/analyzer/analyzercontainer.cpp
   src/analyzer/blockanalyzer.cpp
+  src/analyzer/boombaseanalyzer.cpp
   src/analyzer/boomanalyzer.cpp
   src/analyzer/turbineanalyzer.cpp
   src/analyzer/sonogramanalyzer.cpp
   src/analyzer/waverubberanalyzer.cpp
-  src/analyzer/rainbowanalyzer.cpp
+  src/analyzer/rainbowbaseanalyzer.cpp
+  src/analyzer/rainbowdashanalyzer.cpp
+  src/analyzer/nyancatanalyzer.cpp
 
   src/equalizer/equalizer.cpp
   src/equalizer/equalizerslider.cpp
@@ -719,7 +725,21 @@ set(SOURCES
   src/playlist/playlist.cpp
   src/playlist/playlistbackend.cpp
   src/playlist/playlistcontainer.cpp
-  src/playlist/playlistdelegates.cpp
+  src/playlist/queueditemdelegate.cpp
+  src/playlist/playlistdelegatebase.cpp
+  src/playlist/lengthitemdelegate.cpp
+  src/playlist/sizeitemdelegate.cpp
+  src/playlist/dateitemdelegate.cpp
+  src/playlist/lastplayeditemdelegate.cpp
+  src/playlist/filetypeitemdelegate.cpp
+  src/playlist/textitemdelegate.cpp
+  src/playlist/tagcompleter.cpp
+  src/playlist/tagcompletionitemdelegate.cpp
+  src/playlist/nativeseparatorsdelegate.cpp
+  src/playlist/songsourcedelegate.cpp
+  src/playlist/ratingitemdelegate.cpp
+  src/playlist/ebur128loudnesslufsitemdelegate.cpp
+  src/playlist/ebur128loudnessrangeluitemdelegate.cpp
   src/playlist/playlistfilter.cpp
   src/playlist/playlistheader.cpp
   src/playlist/playlistitem.cpp
@@ -1013,6 +1033,7 @@ set(HEADERS
   src/core/appearance.h
   src/core/iconloader.h
   src/core/appicon.h
+  src/core/treesortfilterproxymodel.h
 
   src/credentialsmanager/credentialsmanager.h
   src/credentialsmanager/credentialsreply.h
@@ -1033,11 +1054,14 @@ set(HEADERS
   src/analyzer/analyzerbase.h
   src/analyzer/analyzercontainer.h
   src/analyzer/blockanalyzer.h
+  src/analyzer/boombaseanalyzer.h
   src/analyzer/boomanalyzer.h
   src/analyzer/turbineanalyzer.h
   src/analyzer/sonogramanalyzer.h
   src/analyzer/waverubberanalyzer.h
-  src/analyzer/rainbowanalyzer.h
+  src/analyzer/rainbowbaseanalyzer.h
+  src/analyzer/rainbowdashanalyzer.h
+  src/analyzer/nyancatanalyzer.h
 
   src/equalizer/equalizer.h
   src/equalizer/equalizerslider.h
@@ -1062,7 +1086,21 @@ set(HEADERS
   src/playlist/playlist.h
   src/playlist/playlistbackend.h
   src/playlist/playlistcontainer.h
-  src/playlist/playlistdelegates.h
+  src/playlist/queueditemdelegate.h
+  src/playlist/playlistdelegatebase.h
+  src/playlist/lengthitemdelegate.h
+  src/playlist/sizeitemdelegate.h
+  src/playlist/dateitemdelegate.h
+  src/playlist/lastplayeditemdelegate.h
+  src/playlist/filetypeitemdelegate.h
+  src/playlist/textitemdelegate.h
+  src/playlist/tagcompleter.h
+  src/playlist/tagcompletionitemdelegate.h
+  src/playlist/nativeseparatorsdelegate.h
+  src/playlist/songsourcedelegate.h
+  src/playlist/ratingitemdelegate.h
+  src/playlist/ebur128loudnesslufsitemdelegate.h
+  src/playlist/ebur128loudnessrangeluitemdelegate.h
   src/playlist/playlistfilter.h
   src/playlist/playlistheader.h
   src/playlist/playlistlistcontainer.h

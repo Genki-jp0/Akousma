@@ -19,6 +19,9 @@
 
 #include "config.h"
 
+#include <cstdlib>
+#include <cstring>
+
 #include <alsa/asoundlib.h>
 
 #include <QString>
@@ -82,6 +85,7 @@ EngineDeviceList AlsaPCMAudioDeviceLister::ListDevices() {
 
 }
 
+// Returns whether a PCM with the IOID hint can be used for playback, PCMs without the hint can be used for both playback and capture.
 bool AlsaPCMAudioDeviceLister::IsOutput(const char *hint_io) {
 
   return !hint_io || strcmp(hint_io, "Output") == 0;

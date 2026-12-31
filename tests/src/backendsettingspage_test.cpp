@@ -38,6 +38,8 @@
 #include "engine/enginebase.h"
 #include "engine/enginedevice.h"
 #include "engine/gstengine.h"
+#include "playlist/playlistbackend.h"
+#include "playlist/playlistmanager.h"
 #include "settings/backendsettingspage.h"
 
 using std::make_shared;
@@ -94,7 +96,10 @@ class BackendSettingsPageTest : public ::testing::Test {
   void CreatePage() {
 
     url_handlers_ = make_shared<UrlHandlers>();
-    player_ = make_shared<Player>(nullptr, url_handlers_, nullptr);
+    // The player connects to the playlist manager, which connects to the playlist backend, they are not used otherwise.
+    const SharedPtr<PlaylistBackend> playlist_backend = make_shared<PlaylistBackend>(nullptr, nullptr, nullptr);
+    const SharedPtr<PlaylistManager> playlist_manager = make_shared<PlaylistManager>(nullptr, nullptr, url_handlers_, playlist_backend, nullptr, nullptr);
+    player_ = make_shared<Player>(nullptr, url_handlers_, playlist_manager);
     page_ = std::make_unique<BackendSettingsPage>(nullptr, player_, make_shared<AudioDeviceListers>());
 
     QComboBox *combobox_output = page_->findChild<QComboBox*>(u"combobox_output"_s);
@@ -188,6 +193,21 @@ TEST_F(BackendSettingsPageTest, FindsDeviceWithNonStringValue) {
   EXPECT_EQ(QVariant(42U), combobox_.itemData(index));
   EXPECT_EQ(index, FindDevice(static_cast<qint64>(42)));
   EXPECT_EQ(-1, FindDevice(u"42"_s));
+
+}
+
+// On macOS the UID of the device is saved, a device ID saved before the UID was used still selects the device.
+TEST_F(BackendSettingsPageTest, FindsDeviceWithSavedDeviceID) {
+
+  EngineDevice device;
+  device.description = u"Speakers"_s;
+  device.values << u"BuiltInSpeakerDevice"_s << 42U;
+  AddDevice(device);
+
+  const int index = FindDevice(static_cast<qint64>(42));
+  ASSERT_NE(-1, index);
+  EXPECT_EQ(QVariant(u"BuiltInSpeakerDevice"_s), combobox_.itemData(index));
+  EXPECT_EQ(index, FindDevice(u"BuiltInSpeakerDevice"_s));
 
 }
 

@@ -25,12 +25,14 @@
 
 #include "gtest_include.h"
 
+#include <QBuffer>
 #include <QByteArray>
 #include <QFile>
 #include <QDir>
 #include <QThread>
 #include <QFuture>
 #include <QIODevice>
+#include <QSignalSpy>
 #include <QString>
 #include <QStringList>
 #include <QTcpServer>
@@ -50,6 +52,7 @@
 #include "core/song.h"
 #include "core/songloader.h"
 #include "core/urlhandlers.h"
+#include "playlistparsers/m3uparser.h"
 #include "tagger/taggerclient.h"
 #include "collection/collectionbackend.h"
 #include "collection/collectionmanager.h"
@@ -311,6 +314,40 @@ SharedPtr<CollectionBackend> EmptyCollectionBackend() {
   SharedPtr<CollectionBackend> collection_backend = make_shared<CollectionBackend>();
   collection_backend->Init(database, nullptr, Song::Source::Collection, QLatin1String(CollectionManager::kSongsTable), QLatin1String(CollectionManager::kDirsTable), QLatin1String(CollectionManager::kSubdirsTable));
   return collection_backend;
+
+}
+
+// Regression test: an ASX playlist in a directory was loaded as a song, other playlists were not.
+TEST(SongLoaderTest, DirectoryWithPlaylistsLoadsOnlyMediaFiles) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  const QString filename = temp_dir.filePath(u"song.flac"_s);
+  ASSERT_TRUE(QFile::copy(u":/audio/strawberry.flac"_s, filename));
+  const QString asx_filename = temp_dir.filePath(u"radio.asx"_s);
+  {
+    QFile file(asx_filename);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    const QByteArray data("<asx version=\"3.0\"><entry><ref href=\"http://example.com/stream\"/></entry></asx>\n");
+    ASSERT_EQ(data.size(), file.write(data));
+    file.close();
+  }
+  {
+    QFile file(temp_dir.filePath(u"radio.m3u"_s));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    const QByteArray data("#EXTM3U\nhttp://example.com/stream\n");
+    ASSERT_EQ(data.size(), file.write(data));
+    file.close();
+  }
+
+  const SongList songs = LoadWithTagger(EmptyCollectionBackend(), QUrl::fromLocalFile(temp_dir.path()));
+  ASSERT_EQ(1, songs.count());
+  EXPECT_EQ(QUrl::fromLocalFile(filename), songs.first().url());
+
+  // The playlist itself can still be opened.
+  const SongList playlist_songs = LoadWithTagger(EmptyCollectionBackend(), QUrl::fromLocalFile(asx_filename));
+  ASSERT_EQ(1, playlist_songs.count());
+  EXPECT_EQ(QUrl(u"http://example.com/stream"_s), playlist_songs.first().url());
 
 }
 
@@ -807,6 +844,7 @@ class FakeHttpServer : public QTcpServer {
     if (path.startsWith("/noreply")) return;
 
     QByteArray status = "200 OK";
+    QByteArray headers;
     QByteArray data;
     if (path.startsWith("/notfound")) {
       status = "404 Not Found";
@@ -814,6 +852,13 @@ class FakeHttpServer : public QTcpServer {
     }
     else if (path.startsWith("/text")) {
       data = "Hello, this is some text which is not a playlist.\n";
+    }
+    else if (path.startsWith("/redirect")) {
+      status = "302 Found";
+      headers = "Location: /moved/to/relative.m3u\r\n";
+    }
+    else if (path.endsWith("/relative.m3u")) {
+      data = "#EXTM3U\n#EXTINF:5,Artist - Title\nMy Songs/01.mp3\n/music/02.mp3\n../03.mp3\nother.m3u\nhttp://example.com/stream.mp3\n";
     }
     else if (path.startsWith("/playlist")) {
       data = "#EXTM3U\nhttp://example.com/stream.mp3\n";
@@ -831,12 +876,31 @@ class FakeHttpServer : public QTcpServer {
       // With a Latin-1 title, so it isn't recognised as UTF-8 text.
       data = "[playlist]\nFile1=http://example.com/stream.mp3\nTitle1=Caf\xe9\nNumberOfEntries=1\n";
     }
+    else if (path.startsWith("/xml/playlist.xspf")) {
+      data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n<trackList>\n<track><location>http://example.com/stream.mp3</location><title>Title</title></track>\n</trackList>\n</playlist>\n";
+    }
+    else if (path.startsWith("/xml/large.xspf")) {
+      data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n<trackList>\n";
+      for (int i = 1; i <= kLargePlaylistEntries; ++i) {
+        data += "<track><location>http://example.com/" + QByteArray(64, 'a') + QByteArray::number(i) + ".mp3</location></track>\n";
+      }
+      data += "</trackList>\n</playlist>\n";
+    }
+    else if (path.startsWith("/xml/playlist.asx")) {
+      data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<asx version=\"3.0\">\n<entry><title>Title</title><ref href=\"http://example.com/stream.mp3\"/></entry>\n</asx>\n";
+    }
+    else if (path.startsWith("/xml/playlist.wpl")) {
+      data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<smil>\n<body><seq><media src=\"http://example.com/stream.mp3\"/></seq></body>\n</smil>\n";
+    }
+    else if (path.startsWith("/xml/other")) {
+      data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<note><to>Someone</to><body>This is not a playlist.</body></note>\n";
+    }
     else if (path.startsWith("/audio")) {
       QFile file(u":/audio/strawberry.flac"_s);
       if (file.open(QIODevice::ReadOnly)) data = file.readAll();
     }
 
-    socket->write("HTTP/1.1 " + status + "\r\nContent-Type: text/plain\r\nContent-Length: " + QByteArray::number(data.size()) + "\r\nConnection: close\r\n\r\n" + data);
+    socket->write("HTTP/1.1 " + status + "\r\n" + headers + "Content-Type: text/plain\r\nContent-Length: " + QByteArray::number(data.size()) + "\r\nConnection: close\r\n\r\n" + data);
     socket->disconnectFromHost();
 
   }
@@ -943,6 +1007,36 @@ TEST_F(SongLoaderRemoteTest, PlaylistIsLoaded) {
 
 }
 
+// Regression test: the relative entries of a playlist from a web address were loaded as local files in the working directory.
+TEST_F(SongLoaderRemoteTest, RelativeEntriesAreRelativeToPlaylistUrl) {
+
+  QStringList errors;
+  SongList songs;
+  EXPECT_EQ(SongLoader::Result::Success, Load(server_.Url(u"/some/lists/relative.m3u"_s), errors, &songs));
+  EXPECT_TRUE(errors.isEmpty()) << errors.join(u'\n').toStdString();
+  ASSERT_EQ(5, songs.count());
+  EXPECT_EQ(server_.Url(u"/some/lists/My%20Songs/01.mp3"_s), songs[0].url());
+  EXPECT_EQ(u"Title"_s, songs[0].title());
+  EXPECT_EQ(Song::Source::Stream, songs[0].source());
+  EXPECT_EQ(server_.Url(u"/music/02.mp3"_s), songs[1].url());
+  EXPECT_EQ(server_.Url(u"/some/03.mp3"_s), songs[2].url());
+  EXPECT_EQ(server_.Url(u"/some/lists/other.m3u"_s), songs[3].url());
+  EXPECT_EQ(QUrl(u"http://example.com/stream.mp3"_s), songs[4].url());
+
+}
+
+// The entries are relative to the address the server redirected to.
+TEST_F(SongLoaderRemoteTest, RelativeEntriesAreRelativeToRedirectedUrl) {
+
+  QStringList errors;
+  SongList songs;
+  EXPECT_EQ(SongLoader::Result::Success, Load(server_.Url(u"/redirect/list.m3u"_s), errors, &songs));
+  EXPECT_TRUE(errors.isEmpty()) << errors.join(u'\n').toStdString();
+  ASSERT_EQ(5, songs.count());
+  EXPECT_EQ(server_.Url(u"/moved/to/My%20Songs/01.mp3"_s), songs[0].url());
+
+}
+
 // Regression test: the data was captured after the typefind, which doesn't pass on the data when it can't find the type, so a playlist with a type GStreamer can't find timed out.
 TEST_F(SongLoaderRemoteTest, PlaylistWithUnknownTypeIsLoaded) {
 
@@ -967,6 +1061,44 @@ TEST_F(SongLoaderRemoteTest, LargePlaylistWithUnknownTypeIsError) {
 
 }
 
+// Regression test: a playlist starting with an XML declaration was added as a stream with the URL of the playlist, since GStreamer finds it to be XML, not text.
+TEST_F(SongLoaderRemoteTest, XmlPlaylistIsLoaded) {
+
+  const QStringList paths = QStringList() << u"/xml/playlist.xspf"_s << u"/xml/playlist.asx"_s << u"/xml/playlist.wpl"_s;
+  for (const QString &path : paths) {
+    QStringList errors;
+    SongList songs;
+    EXPECT_EQ(SongLoader::Result::Success, Load(server_.Url(path), errors, &songs)) << path.toStdString();
+    EXPECT_TRUE(errors.isEmpty()) << errors.join(u'\n').toStdString();
+    ASSERT_EQ(1, songs.count()) << path.toStdString();
+    EXPECT_EQ(QUrl(u"http://example.com/stream.mp3"_s), songs.first().url()) << path.toStdString();
+  }
+
+}
+
+// All the data is received before the playlist is parsed.
+TEST_F(SongLoaderRemoteTest, LargeXmlPlaylistIsLoaded) {
+
+  QStringList errors;
+  SongList songs;
+  EXPECT_EQ(SongLoader::Result::Success, Load(server_.Url(u"/xml/large.xspf"_s), errors, &songs));
+  EXPECT_TRUE(errors.isEmpty()) << errors.join(u'\n').toStdString();
+  EXPECT_EQ(kLargePlaylistEntries, songs.count());
+
+}
+
+// Like other text which is not a playlist, it can't be played.
+TEST_F(SongLoaderRemoteTest, XmlWhichIsNotPlaylistIsError) {
+
+  QStringList errors;
+  SongList songs;
+  EXPECT_EQ(SongLoader::Result::Error, Load(server_.Url(u"/xml/other"_s), errors, &songs));
+  EXPECT_TRUE(songs.isEmpty()) << songs.count();
+  ASSERT_EQ(1, errors.count()) << errors.join(u'\n').toStdString();
+  EXPECT_TRUE(errors.first().contains(u"not a recognised playlist"_s)) << errors.first().toStdString();
+
+}
+
 // Audio is added as a stream.
 TEST_F(SongLoaderRemoteTest, AudioIsLoadedAsStream) {
 
@@ -977,6 +1109,74 @@ TEST_F(SongLoaderRemoteTest, AudioIsLoadedAsStream) {
   EXPECT_TRUE(errors.isEmpty()) << errors.join(u'\n').toStdString();
   ASSERT_EQ(1, songs.count());
   EXPECT_EQ(url, songs.first().url());
+
+}
+
+// Regression test: a remote URL was only finished, or timed out, by the event loop of the thread of the loader, so when exiting while it was loading, the thread waited forever.
+TEST_F(SongLoaderRemoteTest, StopFinishesLoadingWithoutEventLoop) {
+
+  SongLoader loader(make_shared<UrlHandlers>(), nullptr, nullptr);
+  ASSERT_EQ(SongLoader::Result::BlockingLoadRequired, loader.Load(server_.Url(u"/noreply"_s)));
+
+  QSignalSpy spy_new_connection(&server_, &QTcpServer::newConnection);
+  QThreadPool threadpool;
+  QFuture<SongLoader::Result> future = QtConcurrent::run(&threadpool, [&loader]() { return loader.LoadFilenamesBlocking(); });
+  EXPECT_TRUE(spy_new_connection.wait(5000));
+
+  // No events are processed in this thread while waiting.
+  loader.Stop();
+  EXPECT_TRUE(threadpool.waitForDone(2000));
+
+  // Let the load time out if it wasn't stopped, since it uses the loader.
+  ASSERT_TRUE(QTest::qWaitFor([&future]() { return future.isFinished(); }, 10000));
+  EXPECT_EQ(SongLoader::Result::Error, future.result());
+  EXPECT_TRUE(loader.errors().isEmpty()) << loader.errors().join(u'\n').toStdString();
+
+}
+
+// Regression test: the files were still read when the songs were not needed anymore.
+TEST(SongLoaderTest, StoppedLoaderDoesNotReadFiles) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  const QString media_filename = temp_dir.filePath(u"song.flac"_s);
+  ASSERT_TRUE(QFile::copy(u":/audio/strawberry.flac"_s, media_filename));
+
+  SharedPtr<Database> database = make_shared<MemoryDatabase>(nullptr);
+  SharedPtr<CollectionBackend> collection_backend = make_shared<CollectionBackend>();
+  collection_backend->Init(database, nullptr, Song::Source::Collection, QLatin1String(CollectionManager::kSongsTable), QLatin1String(CollectionManager::kDirsTable), QLatin1String(CollectionManager::kSubdirsTable));
+  const SharedPtr<TaggerClient> tagger_client = make_shared<TaggerClient>();
+
+  // Stopped between loading the filename and the metadata.
+  for (const bool stop : {false, true}) {
+    SCOPED_TRACE(stop);
+    SongLoader loader(make_shared<UrlHandlers>(), collection_backend, tagger_client);
+    ASSERT_EQ(SongLoader::Result::BlockingLoadRequired, loader.Load(QUrl::fromLocalFile(media_filename)));
+    ASSERT_EQ(SongLoader::Result::Success, loader.LoadFilenamesBlocking());
+    if (stop) loader.Stop();
+    loader.LoadMetadataBlocking();
+    ASSERT_EQ(1, loader.songs().count());
+    EXPECT_EQ(!stop, loader.songs().first().init_from_file());
+  }
+
+  // Parsers read the files while the playlist is loaded.
+  for (const bool stop : {false, true}) {
+    SCOPED_TRACE(stop);
+    M3UParser parser(tagger_client, collection_backend);
+    if (stop) parser.Stop();
+    QByteArray data("#EXTM3U\nsong.flac\n");
+    QBuffer buffer(&data);
+    ASSERT_TRUE(buffer.open(QIODevice::ReadOnly));
+    const SongList songs = parser.Load(&buffer, QString(), QDir(temp_dir.path())).songs;
+    EXPECT_EQ(!stop, !songs.isEmpty() && songs.first().init_from_file());
+  }
+
+  // Nothing is loaded when it's stopped before loading.
+  SongLoader loader(make_shared<UrlHandlers>(), collection_backend, tagger_client);
+  ASSERT_EQ(SongLoader::Result::BlockingLoadRequired, loader.Load(QUrl::fromLocalFile(temp_dir.path())));
+  loader.Stop();
+  EXPECT_EQ(SongLoader::Result::Error, loader.LoadFilenamesBlocking());
+  EXPECT_TRUE(loader.songs().isEmpty());
 
 }
 

@@ -275,25 +275,6 @@ using namespace Qt::Literals::StringLiterals;
 namespace {
 const int kTrackSliderUpdateTimeMs = 200;
 const int kTrackPositionUpdateTimeMs = 1000;
-
-// Returns the rows of the playlist for the rows of the filter, which stay valid when the filter changes.
-QList<QPersistentModelIndex> SourceIndexes(Playlist *playlist, const QModelIndexList &proxy_indexes) {
-
-  QList<QPersistentModelIndex> source_indexes;
-  source_indexes.reserve(proxy_indexes.count());
-  for (const QModelIndex &proxy_index : proxy_indexes) {
-    source_indexes << QPersistentModelIndex(playlist->filter()->mapToSource(proxy_index));
-  }
-  return source_indexes;
-
-}
-
-// Returns the playlist the index belongs to, which is not necessarily the current playlist when a reply arrives, or nullptr when the row or the playlist was removed.
-Playlist *PlaylistOfIndex(const QPersistentModelIndex &idx) {
-  if (!idx.isValid()) return nullptr;
-  return qobject_cast<Playlist*>(const_cast<QAbstractItemModel*>(idx.model()));
-}
-
 }  // namespace
 
 MainWindow::MainWindow(Application *app,
@@ -391,7 +372,6 @@ MainWindow::MainWindow(Application *app,
       playlist_skip_(nullptr),
       playlist_edit_lyrics_(nullptr),
       playlist_add_to_another_menu_(nullptr),
-      playlistitem_actions_separator_(nullptr),
       playlist_rescan_songs_(nullptr),
       playlist_fetch_metadata_(nullptr),
       playlist_menu_column_(-1),
@@ -414,7 +394,8 @@ MainWindow::MainWindow(Application *app,
       exit_count_(0),
       exit_started_(false),
       playlists_loaded_(false),
-      delete_files_(false) {
+      delete_files_(false),
+      metadata_request_active_(false) {
 
   qLog(Debug) << "Starting";
 
@@ -640,6 +621,9 @@ MainWindow::MainWindow(Application *app,
   QObject::connect(ui_->action_toggle_scrobbling, &QAction::triggered, &*app_->scrobbler(), &AudioScrobbler::ToggleScrobbling);
   QObject::connect(ui_->action_love, &QAction::triggered, this, &MainWindow::Love);
   QObject::connect(&*app_->scrobbler(), &AudioScrobbler::ErrorMessage, this, &MainWindow::ShowErrorDialog);
+  QObject::connect(&*app_->scrobbler(), &AudioScrobbler::SwitchedOnWhilePlaying, this, &MainWindow::UpdateLoveEnabled);
+  QObject::connect(&*app_->scrobbler(), &AudioScrobbler::LoveFailed, this, &MainWindow::UpdateLoveEnabled);
+  QObject::connect(&*app_->playlist_manager(), &PlaylistManager::CurrentSongMetadataChanged, &*app_->scrobbler(), &AudioScrobbler::UpdateNowPlayingMetadata);
 
   // Playlist view actions
   ui_->action_next_playlist->setShortcuts(QList<QKeySequence>() << QKeySequence::fromString(u"Ctrl+Tab"_s) << QKeySequence::fromString(u"Ctrl+PgDown"_s));
@@ -726,6 +710,7 @@ MainWindow::MainWindow(Application *app,
 
   QObject::connect(&*app_->playlist_manager(), &PlaylistManager::AllPlaylistsLoaded, this, &MainWindow::PlaylistsLoaded);
   QObject::connect(&*app_->playlist_manager(), &PlaylistManager::CurrentSongChanged, this, &MainWindow::SongChanged);
+  QObject::connect(&*app_->playlist_manager(), &PlaylistManager::CurrentSongMetadataChanged, this, &MainWindow::SongMetadataChanged);
   QObject::connect(&*app_->playlist_manager(), &PlaylistManager::CurrentSongChanged, &*app_->player(), &Player::CurrentMetadataChanged);
   QObject::connect(&*app_->playlist_manager(), &PlaylistManager::EditingFinished, this, &MainWindow::PlaylistEditFinished);
   QObject::connect(&*app_->playlist_manager(), &PlaylistManager::Error, this, &MainWindow::ShowErrorDialog);
@@ -761,6 +746,7 @@ MainWindow::MainWindow(Application *app,
   QObject::connect(&*app_->player(), &Player::Stopped, &*app_->collection(), &CollectionManager::Stopped);
 
   QObject::connect(&*app_->playlist_manager(), &PlaylistManager::CurrentSongChanged, &*app_->current_albumcover_loader(), &CurrentAlbumCoverLoader::LoadAlbumCover);
+  QObject::connect(&*app_->playlist_manager(), &PlaylistManager::CurrentSongMetadataChanged, &*app_->current_albumcover_loader(), &CurrentAlbumCoverLoader::SongMetadataChanged);
   QObject::connect(&*app_->current_albumcover_loader(), &CurrentAlbumCoverLoader::AlbumCoverLoaded, this, &MainWindow::AlbumCoverLoaded);
 
 #ifdef _MSC_VER
@@ -862,7 +848,6 @@ MainWindow::MainWindow(Application *app,
   playlist_copy_to_device_ = playlist_menu_->addAction(IconLoader::Load(u"device"_s), tr("Copy to device..."), this, &MainWindow::PlaylistCopyToDevice);
   playlist_delete_ = playlist_menu_->addAction(IconLoader::Load(u"edit-delete"_s), tr("Delete from disk..."), this, &MainWindow::PlaylistDelete);
   playlist_menu_->addSeparator();
-  playlistitem_actions_separator_ = playlist_menu_->addSeparator();
   playlist_menu_->addAction(ui_->action_clear_playlist);
   playlist_menu_->addAction(ui_->action_shuffle);
   playlist_menu_->addAction(ui_->action_remove_duplicates);
@@ -924,7 +909,7 @@ MainWindow::MainWindow(Application *app,
   QObject::connect(globalshortcuts_manager_, &GlobalShortcutsManager::ShowOSD, &*app_->player(), &Player::ShowOSD);
   QObject::connect(globalshortcuts_manager_, &GlobalShortcutsManager::TogglePrettyOSD, &*app_->player(), &Player::TogglePrettyOSD);
   QObject::connect(globalshortcuts_manager_, &GlobalShortcutsManager::ToggleScrobbling, &*app_->scrobbler(), &AudioScrobbler::ToggleScrobbling);
-  QObject::connect(globalshortcuts_manager_, &GlobalShortcutsManager::Love, &*app_->scrobbler(), &AudioScrobbler::Love);
+  QObject::connect(globalshortcuts_manager_, &GlobalShortcutsManager::Love, ui_->action_love, &QAction::trigger);
 #endif
 
   // Fancy tabs
@@ -973,6 +958,7 @@ MainWindow::MainWindow(Application *app,
   qLog(Debug) << "Creating playing widget";
   ui_->widget_playing->set_ideal_height(ui_->status_bar->sizeHint().height() + ui_->player_controls->sizeHint().height());
   QObject::connect(&*app_->playlist_manager(), &PlaylistManager::CurrentSongChanged, ui_->widget_playing, &PlayingWidget::SongChanged);
+  QObject::connect(&*app_->playlist_manager(), &PlaylistManager::CurrentSongMetadataChanged, ui_->widget_playing, &PlayingWidget::SongMetadataChanged);
   QObject::connect(&*app_->player(), &Player::PlaylistFinished, ui_->widget_playing, &PlayingWidget::Stopped);
   QObject::connect(&*app_->player(), &Player::Stopped, ui_->widget_playing, &PlayingWidget::Stopped);
   QObject::connect(ui_->widget_playing, &PlayingWidget::ShowAboveStatusBarChanged, this, &MainWindow::PlayingWidgetPositionChanged);
@@ -1308,6 +1294,9 @@ void MainWindow::ReloadAllSettings() {
   app_->playlist_manager()->sequence()->ReloadSettings();
   app_->current_albumcover_loader()->ReloadSettingsAsync();
   album_cover_choice_controller_->ReloadSettings();
+  if (cover_manager_) {
+    cover_manager_->ReloadSettings();
+  }
   context_view_->ReloadSettings();
   file_view_->ReloadSettings();
   queue_view_->ReloadSettings();
@@ -1351,6 +1340,7 @@ void MainWindow::ReloadAllSettings() {
 
 }
 
+// Returns the streaming services which are supported, with their tab and whether they're enabled.
 QList<MainWindow::StreamingServiceTab> MainWindow::StreamingServiceTabs() const {
 
   Settings s;
@@ -1396,6 +1386,8 @@ QList<MainWindow::StreamingServiceTab> MainWindow::StreamingServiceTabs() const 
 
 }
 
+// Adds the streaming services and their tabs which are enabled, and removes the ones which are disabled.
+// At startup the tabs are added before the order of the tabs is loaded, later they're added at the end.
 void MainWindow::ReloadStreamingServices(const bool startup) {
 
   const QList<StreamingServiceTab> tabs = StreamingServiceTabs();
@@ -1610,6 +1602,11 @@ void MainWindow::PlaylistsLoaded() {
     CommandlineOptionsReceived(options);
   }
 
+  const QStringList pending_filenames = std::exchange(pending_filenames_, QStringList());
+  for (const QString &filename : pending_filenames) {
+    LoadUrl(filename);
+  }
+
   app_->player()->PlaylistsLoaded();
 
 }
@@ -1653,6 +1650,7 @@ void MainWindow::MediaStopped() {
 
 }
 
+// Playback can start paused, like when it's resumed at startup, so the slider is enabled here too, not only when playing.
 void MainWindow::MediaPaused() {
 
   ui_->action_stop->setEnabled(true);
@@ -1661,6 +1659,9 @@ void MainWindow::MediaPaused() {
   ui_->action_play_pause->setText(tr("Play"));
 
   ui_->action_play_pause->setEnabled(true);
+
+  const PlaylistItemPtr item = app_->player()->GetCurrentItem();
+  ui_->track_slider->SetCanSeek(item && !(item->options() & PlaylistItem::Option::SeekDisabled));
 
   if (!track_position_timer_->isActive()) {
     track_position_timer_->start();
@@ -1707,12 +1708,18 @@ void MainWindow::SendNowPlaying() {
 
   // Send now playing to scrobble services
   Playlist *playlist = app_->playlist_manager()->active();
-  bool can_love = false;
-  if (app_->scrobbler()->enabled() && playlist && playlist->current_item()) {
-    const Song song = playlist->current_item()->EffectiveMetadata();
+  Song song;
+  if (playlist && playlist->current_item()) {
+    song = playlist->current_item()->EffectiveMetadata();
     app_->scrobbler()->UpdateNowPlaying(song);
-    can_love = song.is_metadata_good();
   }
+  UpdateLoveEnabled(song);
+
+}
+
+void MainWindow::UpdateLoveEnabled(const Song &song) {
+
+  const bool can_love = app_->scrobbler()->CanScrobble(song);
   ui_->action_love->setEnabled(can_love);
   ui_->button_love->setEnabled(can_love);
   systemtrayicon_->LoveStateChanged(can_love);
@@ -1753,8 +1760,19 @@ void MainWindow::SongChanged(const Song &song) {
   album_cover_choice_controller_->cover_from_url_action()->setEnabled(enable_set_art);
   album_cover_choice_controller_->search_for_cover_action()->setEnabled(app_->cover_providers()->HasAnyProviders() && enable_set_art);
   album_cover_choice_controller_->unset_cover_action()->setEnabled(enable_change_art && !song.art_unset());
-  album_cover_choice_controller_->clear_cover_action()->setEnabled(enable_change_art && !song.art_manual().isEmpty());
+  album_cover_choice_controller_->clear_cover_action()->setEnabled(enable_change_art && (!song.art_manual().isEmpty() || song.art_unset()));
   album_cover_choice_controller_->delete_cover_action()->setEnabled(enable_change_art && (song.art_embedded() || !song.art_automatic().isEmpty() || !song.art_manual().isEmpty()));
+
+}
+
+// The cover actions change the cover for the disc of the song, so it needs the new disc number when it was edited.
+// The art is kept, since it can be newer than the art in the playlist, see AlbumCoverLoaded().
+void MainWindow::SongMetadataChanged(const Song &song) {
+
+  if (song != song_playing_) return;
+
+  song_playing_.set_disc(song.disc());
+  song_.set_disc(song.disc());
 
 }
 
@@ -1828,15 +1846,10 @@ void MainWindow::SaveGeometry() {
 
 void MainWindow::PlayIndex(const QModelIndex &idx, Playlist::AutoScroll autoscroll) {
 
-  if (!idx.isValid()) return;
+  // The song can be in another playlist than the current one, like when it's added to the active playlist with MPRIS.
+  const int row = app_->playlist_manager()->SetActiveToPlaylistOfIndex(idx);
+  if (row == -1) return;
 
-  int row = idx.row();
-  if (idx.model() == app_->playlist_manager()->current()->filter()) {
-    // The index was in the proxy model (might've been filtered), so we need to get the actual row in the source model.
-    row = app_->playlist_manager()->current()->filter()->mapToSource(idx).row();
-  }
-
-  app_->playlist_manager()->SetActiveToCurrent();
   // Playing the current song again is a new play, also for the scrobblers, like when double clicking it.
   app_->player()->PlayAt(row, false, 0, EngineBase::TrackChangeType::Manual, autoscroll, true, true);
 
@@ -2000,6 +2013,8 @@ void MainWindow::Seeked(const qint64 microseconds) {
 
 void MainWindow::UpdateTrackPosition() {
 
+  if (app_->player()->is_current_track_loading()) return;
+
   PlaylistItemPtr item = app_->player()->GetCurrentItem();
   if (!item) return;
 
@@ -2111,6 +2126,7 @@ void MainWindow::AddToPlaylist(QMimeData *q_mimedata) {
 
   if (!q_mimedata) return;
 
+  bool new_playlist = false;
   if (MimeData *mimedata = qobject_cast<MimeData*>(q_mimedata)) {
     // Should we replace the flags with the user's preference?
     if (mimedata->override_user_settings_) {
@@ -2125,11 +2141,21 @@ void MainWindow::AddToPlaylist(QMimeData *q_mimedata) {
     }
 
     // Should we create a new playlist for the songs?
-    if (mimedata->open_in_new_playlist_) {
-      app_->playlist_manager()->New(mimedata->get_name_for_new_playlist());
+    if (mimedata->open_in_new_playlist_ && !app_->playlist_manager()->New(mimedata->get_name_for_new_playlist())) {
+      // Don't add to the current playlist instead.
+      delete q_mimedata;
+      return;
     }
+    new_playlist = mimedata->open_in_new_playlist_;
   }
-  app_->playlist_manager()->current()->dropMimeData(q_mimedata, Qt::CopyAction, -1, 0, QModelIndex());
+
+  Playlist *playlist = app_->playlist_manager()->current();
+  if (new_playlist) {
+    playlist->DropMimeDataInNewPlaylist(q_mimedata, Qt::CopyAction);
+  }
+  else {
+    playlist->dropMimeData(q_mimedata, Qt::CopyAction, -1, 0, QModelIndex());
+  }
   delete q_mimedata;
 
 }
@@ -2140,15 +2166,15 @@ void MainWindow::AddToPlaylistFromAction(QAction *action) {
   PlaylistItemPtrList items;
   SongList songs;
 
-  // Get the selected playlist items
-  const QModelIndexList proxy_indexes = ui_->playlist->view()->selectionModel()->selectedRows();
-  for (const QModelIndex &proxy_index : proxy_indexes) {
+  // Get the selected playlist items in the order of the playlist, the rows of the selection are in the order they were selected.
+  QModelIndexList proxy_indexes = ui_->playlist->view()->selectionModel()->selectedRows();
+  std::sort(proxy_indexes.begin(), proxy_indexes.end());
+  for (const QModelIndex &proxy_index : std::as_const(proxy_indexes)) {
     const QModelIndex source_index = app_->playlist_manager()->current()->filter()->mapToSource(proxy_index);
     if (!source_index.isValid()) continue;
     PlaylistItemPtr item = app_->playlist_manager()->current()->item_at(source_index.row());
     if (!item) continue;
-    // Insert copies, so the items are not shared between the playlists, or between rows when adding to the current playlist.
-    items << item->Copy();
+    items << item;
     songs << item->EffectiveMetadata();
   }
 
@@ -2160,14 +2186,14 @@ void MainWindow::AddToPlaylistFromAction(QAction *action) {
     app_->playlist_manager()->New(Song::GetNameForNewPlaylist(songs));
     if (app_->playlist_manager()->current()->id() != current_id) {
       // I'm sure the new playlist was created and is selected, so I can just insert items
-      app_->playlist_manager()->current()->InsertItems(items);
+      app_->playlist_manager()->current()->InsertItemCopies(items);
       // Set back the current playlist
       app_->playlist_manager()->SetCurrentPlaylist(current_id);
     }
   }
   else {
     // We're inserting in a existing playlist
-    app_->playlist_manager()->playlist(destination)->InsertItems(items);
+    app_->playlist_manager()->playlist(destination)->InsertItemCopies(items);
   }
 
 }
@@ -2177,6 +2203,16 @@ void MainWindow::PlaylistMenuHidden() {
   playlist_queue_->setVisible(true);
   playlist_queue_play_next_->setVisible(true);
   playlist_skip_->setVisible(true);
+
+  // The shortcuts of hidden or disabled actions don't work, and the selection can change after the menu was shown.
+  ui_->action_edit_track->setEnabled(true);
+  ui_->action_edit_track->setVisible(true);
+#ifdef HAVE_TAGFETCHER
+  ui_->action_auto_complete_tags->setEnabled(true);
+  ui_->action_auto_complete_tags->setVisible(true);
+#endif
+  ui_->action_add_files_to_transcoder->setEnabled(true);
+  ui_->action_add_files_to_transcoder->setVisible(true);
 
 }
 
@@ -2222,7 +2258,7 @@ void MainWindow::ShowPlaylistContextMenu(const QPoint global_pos, const QModelIn
   int in_skipped = 0;
   int not_in_skipped = 0;
   int local_songs = 0;
-  int streaming_songs = 0;
+  int fetchable_songs = 0;
 
   for (const QModelIndex &idx : selection) {
 
@@ -2236,14 +2272,14 @@ void MainWindow::ShowPlaylistContextMenu(const QPoint global_pos, const QModelIn
       ++local_songs;
     }
 
-    if (item->EffectiveMetadata().is_stream_service()) {
-      ++streaming_songs;
+    if (CanFetchStreamingMetadata(item->EffectiveMetadata().source())) {
+      ++fetchable_songs;
     }
 
     if (item->EffectiveMetadata().has_cue()) {
       cue_selected = true;
     }
-    else if (item->EffectiveMetadata().IsEditable()) {
+    else if (item->OriginalMetadata().IsEditable()) {
       ++editable;
     }
 
@@ -2268,8 +2304,8 @@ void MainWindow::ShowPlaylistContextMenu(const QPoint global_pos, const QModelIn
   playlist_rescan_songs_->setEnabled(local_songs > 0 && editable > 0);
   playlist_rescan_songs_->setVisible(local_songs > 0 && editable > 0);
 
-  playlist_fetch_metadata_->setEnabled(streaming_songs > 0);
-  playlist_fetch_metadata_->setVisible(streaming_songs > 0);
+  playlist_fetch_metadata_->setEnabled(fetchable_songs > 0);
+  playlist_fetch_metadata_->setVisible(fetchable_songs > 0);
 
   ui_->action_add_files_to_transcoder->setEnabled(local_songs > 0 && editable > 0);
   ui_->action_add_files_to_transcoder->setVisible(local_songs > 0 && editable > 0);
@@ -2374,16 +2410,6 @@ void MainWindow::ShowPlaylistContextMenu(const QPoint global_pos, const QModelIn
     playlist_copy_to_device_->setVisible(local_songs > 0);
 
     playlist_delete_->setVisible(delete_files_ && local_songs > 0);
-
-    // Remove old item actions, if any.
-    for (QAction *action : std::as_const(playlistitem_actions_)) {
-      playlist_menu_->removeAction(action);
-    }
-
-    // Get the new item actions, and add them
-    playlistitem_actions_ = item->actions();
-    playlistitem_actions_separator_->setVisible(!playlistitem_actions_.isEmpty());
-    playlist_menu_->insertActions(playlistitem_actions_separator_, playlistitem_actions_);
   }
 
   // If it isn't the first time we right click, we need to remove the menu previously created.
@@ -2404,7 +2430,8 @@ void MainWindow::ShowPlaylistContextMenu(const QPoint global_pos, const QModelIn
       // Don't add the current playlist
       if (playlist_id != app_->playlist_manager()->current()->id()) {
         QAction *existing_playlist = new QAction(playlist_add_to_another_menu_);
-        existing_playlist->setText(app_->playlist_manager()->playlist_name(playlist_id));
+        // A single "&" marks the shortcut key of the action, and is not shown.
+        existing_playlist->setText(app_->playlist_manager()->playlist_name(playlist_id).replace(u'&', "&&"_L1));
         existing_playlist->setData(playlist_id);
         playlist_add_to_another_menu_->addAction(existing_playlist);
       }
@@ -2489,6 +2516,7 @@ void MainWindow::RescanSongs() {
 
 }
 
+// Gets the selected songs in the current playlist which can be edited, returns false when there are none.
 bool MainWindow::GetSelectedPlaylistSongs(SongList &songs, PlaylistItemPtrList &items) const {
 
   const QModelIndexList proxy_indexes = ui_->playlist->view()->selectionModel()->selectedRows();
@@ -2584,6 +2612,7 @@ void MainWindow::LyricsEditorAccepted() {
 
 }
 
+// Updates the playlist items of the songs saved by the tag editor or the lyrics editor.
 void MainWindow::UpdateEditedPlaylistItems(SongEditor *song_editor, Playlist *playlist) {
 
   const PlaylistItemPtrList items = song_editor->playlist_items();
@@ -2677,7 +2706,7 @@ void MainWindow::RenumberTracks() {
 
   // The edited songs are updated right away, which can remove them from the filter, so the rows are mapped before.
   Playlist *playlist = app_->playlist_manager()->current();
-  const QList<QPersistentModelIndex> source_indexes = SourceIndexes(playlist, indexes);
+  const QList<QPersistentModelIndex> source_indexes = PlaylistManager::SourceIndexes(playlist, indexes);
   for (const QPersistentModelIndex &source_index : source_indexes) {
     if (!source_index.isValid()) continue;
     PlaylistItemPtr item = playlist->item_at(source_index.row());
@@ -2696,22 +2725,24 @@ void MainWindow::SelectionSetValue() {
   const QModelIndex menu_index = PlaylistMenuIndex();
   if (!menu_index.isValid()) return;
 
+  // The edited songs are updated right away, which can remove them from the filter, so the rows are mapped before.
+  Playlist *playlist = app_->playlist_manager()->current();
+  const QList<QPersistentModelIndex> source_indexes = PlaylistManager::SourceIndexes(playlist, ui_->playlist->view()->selectionModel()->selectedRows());
+
   // The display role shows comments on one line.
-  SetSelectionColumnValue(static_cast<Playlist::Column>(menu_index.column()), menu_index.data(Qt::EditRole));
+  SetColumnValue(playlist, source_indexes, static_cast<Playlist::Column>(menu_index.column()), menu_index.data(Qt::EditRole));
 
 }
 
-void MainWindow::SetSelectionColumnValue(const Playlist::Column column, const QVariant &value, const int edited_row) {
+void MainWindow::SetColumnValue(Playlist *playlist, const QList<QPersistentModelIndex> &source_indexes, const Playlist::Column column, const QVariant &value, const int edited_row) {
 
-  // The edited songs are updated right away, which can remove them from the filter, so the rows are mapped before.
-  Playlist *playlist = app_->playlist_manager()->current();
-  const QList<QPersistentModelIndex> source_indexes = SourceIndexes(playlist, ui_->playlist->view()->selectionModel()->selectedRows());
   for (const QPersistentModelIndex &source_index : source_indexes) {
     if (!source_index.isValid() || source_index.row() == edited_row) continue;
     PlaylistItemPtr item = playlist->item_at(source_index.row());
     if (!item) continue;
     const Song song = item->OriginalMetadata();
-    if (!song.is_valid()) continue;
+    // Like the tag editor, songs which can't be edited are skipped, the tags of a CUE sheet track would be written to the file of all its tracks.
+    if (!song.IsEditable()) continue;
     if (song.url().isLocalFile()) {
       // Only the value is written, the other tags are read from the file, the playlist can have older tags.
       playlist->SaveColumnValue(source_index, column, value);
@@ -2870,9 +2901,14 @@ void MainWindow::PlaylistClearCurrent() {
 
 void MainWindow::PlaylistEditFinished(const int playlist_id, const QModelIndex &idx, const QVariant &value) {
 
-  if (app_->playlist_manager()->current() && playlist_id == app_->playlist_manager()->current()->id() && playlist_menu_index_ == idx) {
-    SetSelectionColumnValue(static_cast<Playlist::Column>(idx.column()), value, idx.row());
-  }
+  Playlist *playlist = app_->playlist_manager()->current();
+  if (!playlist || playlist_id != playlist->id() || playlist_menu_index_ != idx) return;
+
+  // The selection can already have changed because of the edit, so use the rows which were selected before it.
+  SetColumnValue(playlist, ui_->playlist->view()->edited_selection(), static_cast<Playlist::Column>(idx.column()), value, idx.row());
+
+  // The current row can have changed because of the edit, see PlaylistCurrentChanged().
+  if (playlist_menu_index_ != playlist->filter()->mapToSource(ui_->playlist->view()->currentIndex())) playlist_menu_index_ = QPersistentModelIndex();
 
 }
 
@@ -2934,42 +2970,13 @@ void MainWindow::CommandlineOptionsReceived(const CommandlineOptions &options) {
       app_->player()->RestartOrPrevious();
       break;
 
-    case CommandlineOptions::PlayerAction::ResizeWindow:{
-      if (options.window_size().contains(u'x') && options.window_size().length() >= 4) {
-        QString str_w = options.window_size().left(options.window_size().indexOf(u'x'));
-        QString str_h = options.window_size().right(options.window_size().length() - options.window_size().indexOf(u'x') - 1);
-        bool w_ok = false;
-        bool h_ok = false;
-        int w = str_w.toInt(&w_ok);
-        int h = str_h.toInt(&h_ok);
-        if (w_ok && h_ok) {
-          QSize window_size(w, h);
-          if (window_size.isValid()) {
-            QScreen *screen = this->screen();
-            if (screen) {
-              const QRect sr = screen->availableGeometry();
-              window_size = window_size.boundedTo(sr.size());
-              if (window_size.width() >= sr.width() && window_size.height() >= sr.height()) {
-                resize(window_size);
-                showMaximized();
-              }
-              else {
-                showNormal();
-                resize(window_size);
-                const QRect wr({}, size().boundedTo(sr.size()));
-                resize(wr.size());
-                move(sr.center() - wr.center());
-              }
-            }
-          }
-        }
-      }
-      break;
-    }
-
     case CommandlineOptions::PlayerAction::None:
       break;
 
+  }
+
+  if (!options.window_size().isEmpty()) {
+    ResizeWindow(options.window_size());
   }
 
   if (!options.urls().empty()) {
@@ -3025,18 +3032,53 @@ void MainWindow::CommandlineOptionsReceived(const CommandlineOptions &options) {
   }
 
   // Seek to the start instead of wrapping around when the position is negative.
-  if (options.seek_to() != -1) {
+  if (options.play_track_at() != -1) {
+    // The position is for the track to play, not the track which is playing now.
+    app_->player()->PlayTrackFromPosition(options.play_track_at(), static_cast<quint64>(std::max(0, options.seek_to() != -1 ? options.seek_to() : options.seek_by())));
+  }
+  else if (options.seek_to() != -1) {
     app_->player()->SeekTo(static_cast<quint64>(std::max(0, options.seek_to())));
   }
   else if (options.seek_by() != 0) {
     app_->player()->SeekTo(static_cast<quint64>(std::max<qint64>(0, app_->player()->engine()->position_nanosec() / kNsecPerSec + options.seek_by())));
   }
 
-  if (options.play_track_at() != -1) app_->player()->PlayAt(options.play_track_at(), false, 0, EngineBase::TrackChangeType::Manual, Playlist::AutoScroll::Maybe, true);
-
   if (options.show_osd()) app_->player()->ShowOSD();
 
   if (options.toggle_pretty_osd()) app_->player()->TogglePrettyOSD();
+
+}
+
+void MainWindow::ResizeWindow(const QString &window_size) {
+
+  if (!window_size.contains(u'x') || window_size.length() < 4) return;
+
+  const qsizetype separator = window_size.indexOf(u'x');
+  bool width_ok = false;
+  bool height_ok = false;
+  const int width = window_size.left(separator).toInt(&width_ok);
+  const int height = window_size.mid(separator + 1).toInt(&height_ok);
+  if (!width_ok || !height_ok) return;
+
+  QSize new_size(width, height);
+  if (!new_size.isValid()) return;
+
+  const QScreen *screen = this->screen();
+  if (!screen) return;
+
+  const QRect sr = screen->availableGeometry();
+  new_size = new_size.boundedTo(sr.size());
+  if (new_size.width() >= sr.width() && new_size.height() >= sr.height()) {
+    resize(new_size);
+    showMaximized();
+  }
+  else {
+    showNormal();
+    resize(new_size);
+    const QRect wr({}, size().boundedTo(sr.size()));
+    resize(wr.size());
+    move(sr.center() - wr.center());
+  }
 
 }
 
@@ -3058,8 +3100,16 @@ void MainWindow::Activate() {
 bool MainWindow::LoadUrl(const QString &url) {
 
   if (QFile::exists(url)) {
+    if (!playlists_loaded_) {
+      // Like the command-line options, files opened at startup are added when the playlists are loaded, before the saved playback is resumed.
+      pending_filenames_ << url;
+      return true;
+    }
     MimeData *mimedata = new MimeData;
     mimedata->setUrls(QList<QUrl>() << QUrl::fromLocalFile(url));
+    // The file is inserted and played asynchronously, after the saved playback would be resumed.
+    ApplyPlayBehaviour(menu_playmode_, mimedata);
+    if (mimedata->play_now_) app_->player()->SkipResumePlayback();
     AddToPlaylist(mimedata);
     return true;
   }
@@ -3620,10 +3670,13 @@ void MainWindow::PlaylistViewSelectionModelChanged() {
 
 void MainWindow::PlaylistCurrentChanged(const QModelIndex &proxy_current) {
 
+  // An edit can remove the edited row from the filter, the index is still needed when the editing finished, see PlaylistEditFinished().
+  if (ui_->playlist->view()->is_committing_edit()) return;
+
   const QModelIndex source_current = app_->playlist_manager()->current()->filter()->mapToSource(proxy_current);
 
-  // If the user moves the current index using the keyboard and then presses
-  // F2, we don't want that editing the last column that was right clicked on.
+  // An edited value is set for all the selected songs when the edited index is the one which was right-clicked, see PlaylistEditFinished().
+  // When the current index was changed since, the edit wasn't started from the menu, so only the edited song is changed.
   if (playlist_menu_index_ != source_current) playlist_menu_index_ = QPersistentModelIndex();
 
 }
@@ -3663,7 +3716,13 @@ void MainWindow::AutoCompleteTags() {
     return;
   }
 
-  autocomplete_tag_items_.clear();
+  // Get the selected songs
+  SongList songs;
+  PlaylistItemPtrList items;
+  // The dialog can still be open for other songs, then their items are kept, so they are reloaded when it's accepted.
+  if (!GetSelectedPlaylistSongs(songs, items)) return;
+
+  autocomplete_tag_items_ = items;
   autocomplete_tag_playlist_ = app_->playlist_manager()->current();
 
   // Create the tag fetching stuff if it hasn't been already
@@ -3679,23 +3738,7 @@ void MainWindow::AutoCompleteTags() {
     QObject::connect(&*track_selection_dialog_, &TrackSelectionDialog::Error, this, &MainWindow::ShowErrorDialog);
   }
 
-  // Get the selected songs and start fetching tags for them
-  SongList songs;
-  const QModelIndexList proxy_indexes = ui_->playlist->view()->selectionModel()->selectedRows();
-  for (const QModelIndex &proxy_index : proxy_indexes) {
-    const QModelIndex source_index = app_->playlist_manager()->current()->filter()->mapToSource(proxy_index);
-    if (!source_index.isValid()) continue;
-    PlaylistItemPtr item = app_->playlist_manager()->current()->item_at(source_index.row());
-    if (!item) continue;
-    Song song = item->OriginalMetadata();
-    if (song.IsEditable()) {
-      songs << song;
-      autocomplete_tag_items_ << item;
-    }
-  }
-
-  if (songs.isEmpty()) return;
-
+  // Start fetching tags for the songs
   track_selection_dialog_->Init(songs);
   tag_fetcher_->StartFetch(songs);
   track_selection_dialog_->show();
@@ -3820,8 +3863,8 @@ void MainWindow::DeleteCover() {
     confirmed_files = album_cover_choice_controller_->ConfirmDeleteCover(SongList() << song);
     if (!confirmed_files) return;
     // The current song can change while the user is asked, then the cover of the song the user was asked about is deleted.
-    // When the cover of the album changed, like when a fetched cover was saved, the user is asked again about the new cover.
-    if (!song_.IsOnSameAlbum(song) || song_.IsArtEqual(song)) break;
+    // When the cover of the disc changed, like when a fetched cover was saved, the user is asked again about the new cover.
+    if (!song_.IsOnSameAlbum(song) || !song_.IsOnSameDisc(song) || song_.IsArtEqual(song)) break;
     song = song_;
   }
   album_cover_choice_controller_->DeleteCover(song, true, *confirmed_files);
@@ -3856,7 +3899,7 @@ void MainWindow::AlbumCoverLoaded(const Song &song, const AlbumCoverLoaderResult
   album_cover_choice_controller_->cover_from_url_action()->setEnabled(enable_set_art);
   album_cover_choice_controller_->search_for_cover_action()->setEnabled(app_->cover_providers()->HasAnyProviders() && enable_set_art);
   album_cover_choice_controller_->unset_cover_action()->setEnabled(enable_change_art && !song.art_unset());
-  album_cover_choice_controller_->clear_cover_action()->setEnabled(enable_change_art && !song.art_manual().isEmpty());
+  album_cover_choice_controller_->clear_cover_action()->setEnabled(enable_change_art && (!song.art_manual().isEmpty() || song.art_unset()));
   album_cover_choice_controller_->delete_cover_action()->setEnabled(enable_change_art && result.success && result.type != AlbumCoverLoaderResult::Type::Unset);
 
   GetCoverAutomatically();
@@ -3920,10 +3963,11 @@ void MainWindow::SetToggleScrobblingIcon(const bool value) {
 
 void MainWindow::Love() {
 
-  app_->scrobbler()->Love();
+  // Disable love before sending it, a love that fails right away enables it again from UpdateLoveEnabled().
   ui_->button_love->setEnabled(false);
   ui_->action_love->setEnabled(false);
   systemtrayicon_->LoveStateChanged(false);
+  app_->scrobbler()->Love();
 
 }
 
@@ -3990,6 +4034,10 @@ void MainWindow::PlaylistDelete() {
     if (app_->player()->GetState() == EngineBase::State::Playing && playlist == app_->playlist_manager()->active() && playlist->rowCount() == removed_count) {
       app_->player()->Stop();
     }
+    // A paused song is stopped, playing the next song would start playback again.
+    else if (app_->player()->GetState() == EngineBase::State::Paused && is_current_item) {
+      app_->player()->Stop();
+    }
 
     // The shown and the hidden rows are undone as one step.
     if (removed_count > 0) playlist->BeginRemoveItemsUndoStep(removed_count);
@@ -3999,14 +4047,13 @@ void MainWindow::PlaylistDelete() {
       ui_->playlist->view()->RemoveSelected();
     }
 
-    // The view can only remove the rows it shows, the hidden rows are removed from the playlist, from the last row, so the other rows don't move.
+    // The view can only remove the rows it shows, the hidden rows are removed from the playlist.
     QList<int> hidden_source_rows;
     for (const QPersistentModelIndex &source_idx : std::as_const(hidden_source_indexes)) {
       if (source_idx.isValid()) hidden_source_rows << source_idx.row();
     }
-    std::sort(hidden_source_rows.begin(), hidden_source_rows.end(), std::greater<int>());
-    for (const int source_row : std::as_const(hidden_source_rows)) {
-      playlist->removeRows(source_row, 1, QModelIndex());
+    if (!hidden_source_rows.isEmpty()) {
+      playlist->removeRows(hidden_source_rows);
     }
 
     if (removed_count > 0) playlist->EndRemoveItemsUndoStep();
@@ -4062,6 +4109,24 @@ void MainWindow::FocusSearchField() {
 
 }
 
+bool MainWindow::CanFetchStreamingMetadata(const Song::Source source) const {
+
+  switch (source) {
+#ifdef HAVE_QOBUZ
+    case Song::Source::Qobuz:
+#endif
+#ifdef HAVE_SPOTIFY
+    case Song::Source::Spotify:
+#endif
+#if defined(HAVE_QOBUZ) || defined(HAVE_SPOTIFY)
+      return app_->streaming_services()->ServiceBySource(source) != nullptr;
+#endif
+    default:
+      return false;
+  }
+
+}
+
 void MainWindow::FetchStreamingMetadata() {
 
   const QModelIndexList proxy_indexes = ui_->playlist->view()->selectionModel()->selectedRows();
@@ -4072,6 +4137,7 @@ void MainWindow::FetchStreamingMetadata() {
     if (!item) continue;
 
     const Song &song = item->EffectiveMetadata();
+    if (!CanFetchStreamingMetadata(song.source())) continue;
     const QPersistentModelIndex persistent_index = QPersistentModelIndex(source_index);
     QString track_id;
 
@@ -4110,7 +4176,7 @@ void MainWindow::FetchStreamingMetadata() {
   }
 
   // Start processing the queue if it's not already running
-  if (!metadata_queue_.isEmpty() && !metadata_queue_timer_->isActive()) {
+  if (!metadata_queue_.isEmpty() && !metadata_request_active_ && !metadata_queue_timer_->isActive()) {
     ProcessMetadataQueue();
   }
 
@@ -4131,44 +4197,17 @@ void MainWindow::ProcessMetadataQueue() {
       QobuzMetadataRequest *request = new QobuzMetadataRequest(&*qobuz_service, qobuz_service->network(), this);
       QObject::connect(request, &QobuzMetadataRequest::MetadataReceived, this, [this, metadata_queue_entry, request, qobuz_service](const QString &received_track_id, const Song &fetched_song) {
         Q_UNUSED(received_track_id);
-        Playlist *playlist = PlaylistOfIndex(metadata_queue_entry.persistent_index);
-        if (playlist && fetched_song.is_valid()) {
-          PlaylistItemPtr playlist_item = playlist->item_at(metadata_queue_entry.persistent_index.row());
-          if (playlist_item) {
-            const Song old_song = playlist_item->OriginalMetadata();
-            Song updated_song = old_song;
-            // Update all metadata fields from the fetched song
-            if (!fetched_song.title().isEmpty()) updated_song.set_title(fetched_song.title());
-            if (!fetched_song.artist().isEmpty()) updated_song.set_artist(fetched_song.artist());
-            if (!fetched_song.album().isEmpty()) updated_song.set_album(fetched_song.album());
-            if (!fetched_song.albumartist().isEmpty()) updated_song.set_albumartist(fetched_song.albumartist());
-            if (!fetched_song.genre().isEmpty()) updated_song.set_genre(fetched_song.genre());
-            if (!fetched_song.composer().isEmpty()) updated_song.set_composer(fetched_song.composer());
-            if (!fetched_song.performer().isEmpty()) updated_song.set_performer(fetched_song.performer());
-            if (!fetched_song.comment().isEmpty()) updated_song.set_comment(fetched_song.comment());
-            if (fetched_song.track() > 0) updated_song.set_track(fetched_song.track());
-            if (fetched_song.disc() > 0) updated_song.set_disc(fetched_song.disc());
-            if (fetched_song.year() > 0) updated_song.set_year(fetched_song.year());
-            if (fetched_song.length_nanosec() > 0) updated_song.set_length_nanosec(fetched_song.length_nanosec());
-            if (fetched_song.art_automatic().isValid()) updated_song.set_art_automatic(fetched_song.art_automatic());
-            playlist->UpdateItemMetadata(metadata_queue_entry.persistent_index.row(), playlist_item, updated_song, false);
-          }
-        }
+        UpdateFetchedMetadata(metadata_queue_entry.persistent_index, fetched_song);
         request->deleteLater();
-        // Process next item in queue
-        if (!metadata_queue_.isEmpty()) {
-          metadata_queue_timer_->start();
-        }
+        MetadataRequestFinished();
       });
       QObject::connect(request, &QobuzMetadataRequest::MetadataFailure, this, [this, request, qobuz_service](const QString &failed_track_id, const QString &error) {
         Q_UNUSED(failed_track_id);
         qLog(Error) << "Failed to fetch Qobuz metadata:" << error;
         request->deleteLater();
-        // Process next item in queue
-        if (!metadata_queue_.isEmpty()) {
-          metadata_queue_timer_->start();
-        }
+        MetadataRequestFinished();
       });
+      metadata_request_active_ = true;
       request->FetchTrackMetadata(metadata_queue_entry.track_id);
       return;
     }
@@ -4182,44 +4221,17 @@ void MainWindow::ProcessMetadataQueue() {
       SpotifyMetadataRequest *request = new SpotifyMetadataRequest(&*spotify_service, app_->network(), this);
       QObject::connect(request, &SpotifyMetadataRequest::MetadataReceived, this, [this, metadata_queue_entry, request, spotify_service](const QString &received_track_id, const Song &fetched_song) {
         Q_UNUSED(received_track_id);
-        Playlist *playlist = PlaylistOfIndex(metadata_queue_entry.persistent_index);
-        if (playlist && fetched_song.is_valid()) {
-          PlaylistItemPtr playlist_item = playlist->item_at(metadata_queue_entry.persistent_index.row());
-          if (playlist_item) {
-            const Song old_song = playlist_item->OriginalMetadata();
-            Song updated_song = old_song;
-            // Update all metadata fields from the fetched song
-            if (!fetched_song.title().isEmpty()) updated_song.set_title(fetched_song.title());
-            if (!fetched_song.artist().isEmpty()) updated_song.set_artist(fetched_song.artist());
-            if (!fetched_song.album().isEmpty()) updated_song.set_album(fetched_song.album());
-            if (!fetched_song.albumartist().isEmpty()) updated_song.set_albumartist(fetched_song.albumartist());
-            if (!fetched_song.genre().isEmpty()) updated_song.set_genre(fetched_song.genre());
-            if (!fetched_song.composer().isEmpty()) updated_song.set_composer(fetched_song.composer());
-            if (!fetched_song.performer().isEmpty()) updated_song.set_performer(fetched_song.performer());
-            if (!fetched_song.comment().isEmpty()) updated_song.set_comment(fetched_song.comment());
-            if (fetched_song.track() > 0) updated_song.set_track(fetched_song.track());
-            if (fetched_song.disc() > 0) updated_song.set_disc(fetched_song.disc());
-            if (fetched_song.year() > 0) updated_song.set_year(fetched_song.year());
-            if (fetched_song.length_nanosec() > 0) updated_song.set_length_nanosec(fetched_song.length_nanosec());
-            if (fetched_song.art_automatic().isValid()) updated_song.set_art_automatic(fetched_song.art_automatic());
-            playlist->UpdateItemMetadata(metadata_queue_entry.persistent_index.row(), playlist_item, updated_song, false);
-          }
-        }
+        UpdateFetchedMetadata(metadata_queue_entry.persistent_index, fetched_song);
         request->deleteLater();
-        // Process next item in queue
-        if (!metadata_queue_.isEmpty()) {
-          metadata_queue_timer_->start();
-        }
+        MetadataRequestFinished();
       });
       QObject::connect(request, &SpotifyMetadataRequest::MetadataFailure, this, [this, request, spotify_service](const QString &failed_track_id, const QString &error) {
         Q_UNUSED(failed_track_id);
         qLog(Error) << "Failed to fetch Spotify metadata:" << error;
         request->deleteLater();
-        // Process next item in queue
-        if (!metadata_queue_.isEmpty()) {
-          metadata_queue_timer_->start();
-        }
+        MetadataRequestFinished();
       });
+      metadata_request_active_ = true;
       request->FetchTrackMetadata(metadata_queue_entry.track_id);
       return;
     }
@@ -4230,5 +4242,43 @@ void MainWindow::ProcessMetadataQueue() {
   if (!metadata_queue_.isEmpty()) {
     metadata_queue_timer_->start();
   }
+
+}
+
+// Updates the song at the index with the metadata fetched from the streaming service, the metadata the service doesn't have is kept.
+void MainWindow::UpdateFetchedMetadata(const QPersistentModelIndex &index, const Song &fetched_song) {
+
+  Playlist *playlist = PlaylistManager::PlaylistOfIndex(index);
+  if (!playlist || !fetched_song.is_valid()) return;
+
+  PlaylistItemPtr playlist_item = playlist->item_at(index.row());
+  if (!playlist_item) return;
+
+  Song updated_song = playlist_item->OriginalMetadata();
+  if (!fetched_song.title().isEmpty()) updated_song.set_title(fetched_song.title());
+  if (!fetched_song.artist().isEmpty()) updated_song.set_artist(fetched_song.artist());
+  if (!fetched_song.album().isEmpty()) updated_song.set_album(fetched_song.album());
+  if (!fetched_song.albumartist().isEmpty()) updated_song.set_albumartist(fetched_song.albumartist());
+  if (!fetched_song.genre().isEmpty()) updated_song.set_genre(fetched_song.genre());
+  if (!fetched_song.composer().isEmpty()) updated_song.set_composer(fetched_song.composer());
+  if (!fetched_song.performer().isEmpty()) updated_song.set_performer(fetched_song.performer());
+  if (!fetched_song.comment().isEmpty()) updated_song.set_comment(fetched_song.comment());
+  if (fetched_song.track() > 0) updated_song.set_track(fetched_song.track());
+  if (fetched_song.disc() > 0) updated_song.set_disc(fetched_song.disc());
+  if (fetched_song.year() > 0) updated_song.set_year(fetched_song.year());
+  if (fetched_song.length_nanosec() > 0) updated_song.set_length_nanosec(fetched_song.length_nanosec());
+  if (fetched_song.art_automatic().isValid()) updated_song.set_art_automatic(fetched_song.art_automatic());
+
+  if (playlist->UpdateItemMetadata(index.row(), playlist_item, updated_song, false)) {
+    playlist->ScheduleSaveItem(playlist_item);
+  }
+
+}
+
+// The timer is also started when the queue is empty, so songs added right after the last request are not requested too early.
+void MainWindow::MetadataRequestFinished() {
+
+  metadata_request_active_ = false;
+  metadata_queue_timer_->start();
 
 }

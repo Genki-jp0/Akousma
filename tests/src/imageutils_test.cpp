@@ -88,6 +88,36 @@ TEST(ImageUtilsTest, SaveImageToJpegDataSavesJpeg) {
 
 }
 
+// Regression test: JPEG images can't be transparent, and the transparent parts of a cover were black, so a dark logo couldn't be seen.
+TEST(ImageUtilsTest, SaveImageToJpegDataUsesWhiteBackgroundForTransparentImage) {
+
+  // The left half is transparent, and the right half is half transparent black.
+  QImage image(64, 32, QImage::Format_ARGB32);
+  image.fill(Qt::transparent);
+  for (int y = 0; y < image.height(); ++y) {
+    for (int x = 32; x < image.width(); ++x) {
+      image.setPixelColor(x, y, QColor(0, 0, 0, 128));
+    }
+  }
+  image.setDevicePixelRatio(2.0);
+
+  const QImage jpeg_image = QImage::fromData(ImageUtils::SaveImageToJpegData(image), "JPEG");
+  ASSERT_EQ(QSize(64, 32), jpeg_image.size());
+  EXPECT_GT(qGray(jpeg_image.pixel(8, 16)), 250);
+  EXPECT_NEAR(127, qGray(jpeg_image.pixel(56, 16)), 5);
+
+}
+
+TEST(ImageUtilsTest, RemoveTransparencyKeepsImageWithoutTransparency) {
+
+  QImage image(32, 32, QImage::Format_RGB32);
+  image.fill(Qt::blue);
+  const QImage opaque_image = ImageUtils::RemoveTransparency(image);
+  EXPECT_EQ(image.cacheKey(), opaque_image.cacheKey());
+  EXPECT_TRUE(ImageUtils::RemoveTransparency(QImage()).isNull());
+
+}
+
 // An image which can't be saved as JPEG gives no data.
 TEST(ImageUtilsTest, SaveImageToJpegDataGivesNoDataWhenSavingFails) {
 
@@ -124,6 +154,27 @@ TEST(ImageUtilsTest, MimeTypeFromContentTypeIsSupportedImageType) {
     EXPECT_TRUE(ImageUtils::IsSupportedImageType(Utilities::MimeTypeFromContentType(content_type))) << content_type.toStdString();
   }
   EXPECT_FALSE(ImageUtils::IsSupportedImageType(Utilities::MimeTypeFromContentType(u"text/html; charset=utf-8"_s)));
+
+}
+
+// The colors of thin lines are kept with the quality used for covers.
+TEST(ImageUtilsTest, SaveImageToJpegDataUsesQuality) {
+
+  // Red lines on black, with the default quality they get dark, since the colors are blurred.
+  QImage image(64, 64, QImage::Format_RGB32);
+  image.fill(Qt::black);
+  for (int y = 0; y < image.height(); ++y) {
+    for (int x = 0; x < image.width(); x += 4) {
+      image.setPixel(x, y, qRgb(255, 0, 0));
+    }
+  }
+
+  const QImage default_image = QImage::fromData(ImageUtils::SaveImageToJpegData(image), "JPEG");
+  const QImage cover_image = QImage::fromData(ImageUtils::SaveImageToJpegData(image, ImageUtils::kCoverJpegQuality), "JPEG");
+  ASSERT_EQ(image.size(), default_image.size());
+  ASSERT_EQ(image.size(), cover_image.size());
+  EXPECT_LT(qRed(default_image.pixel(32, 32)), 200);
+  EXPECT_GT(qRed(cover_image.pixel(32, 32)), 230);
 
 }
 

@@ -27,7 +27,9 @@
 #include <sqlite3.h>
 
 #include <QObject>
+#include <QCoreApplication>
 #include <QThread>
+#include <QThreadPool>
 #include <QMutex>
 #include <QIODevice>
 #include <QDir>
@@ -52,7 +54,7 @@
 
 using namespace Qt::Literals::StringLiterals;
 
-const int Database::kSchemaVersion = 32;
+const int Database::kSchemaVersion = 33;
 const int Database::kMinSupportedSchemaVersion = 10;
 
 namespace {
@@ -75,6 +77,18 @@ std::filesystem::path FilesystemPath(const QString &filename) {
 #endif
 }
 
+// The database can't be used without the application instance, but Qt only waits for the threads of the global thread pool after the instance is cleared.
+// Wait for them before that, so queries which are still running in these threads when exiting are finished first.
+void WaitForGlobalThreadPoolBeforeApplicationIsDestroyed() {
+
+  static const bool added = []() {
+    qAddPostRoutine([]() { QThreadPool::globalInstance()->waitForDone(); });
+    return true;
+  }();
+  Q_UNUSED(added)
+
+}
+
 QString DefaultDirectory() {
   return QDir::toNativeSeparators(StandardPaths::WritableLocation(StandardPaths::StandardLocation::AppLocalDataLocation)).replace(u"Akousma"_s, u"akousma"_s);
 }
@@ -95,6 +109,8 @@ Database::Database(SharedPtr<TaskManager> task_manager, QObject *parent, const Q
   setObjectName(QLatin1String(QObject::metaObject()->className()));
 
   original_thread_ = thread();
+
+  WaitForGlobalThreadPoolBeforeApplicationIsDestroyed();
 
   {
     QMutexLocker l(&sNextConnectionIdMutex);
@@ -344,6 +360,7 @@ bool Database::UpdateMainSchema(QSqlDatabase *db, QString &error) {
 
 }
 
+// The error when the database could not be opened, created or updated when it was constructed, or an empty string.
 QString Database::startup_error() {
 
   QMutexLocker l(&connect_mutex_);
@@ -351,6 +368,7 @@ QString Database::startup_error() {
 
 }
 
+// Only called from Connect(), which holds connect_mutex_.
 void Database::SetStartupError(const QSqlDatabase &db, const QString &error) {
 
   qLog(Error) << "Database" << db.databaseName() << error;

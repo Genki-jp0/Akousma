@@ -20,6 +20,9 @@
 #include "config.h"
 #include "apicredentials.h"
 
+#include <algorithm>
+#include <iterator>
+
 #include <QVariant>
 #include <QByteArray>
 #include <QString>
@@ -199,10 +202,11 @@ void OpenTidalCoverProvider::FinishSearch(SearchRequestPtr search_request) {
 
   search_request->finished = true;
   search_requests_.remove(search_request->id);
-  Q_EMIT SearchFinished(search_request->id, search_request->results);
+  Q_EMIT SearchFinished(search_request->id, CoverProviderSearchResults());
 
 }
 
+// The requests are sent one at a time, and each search has a time limit, so the searches are sent first, and then take turns, otherwise the last searches could reach the time limit before any cover was found.
 void OpenTidalCoverProvider::FlushRequests() {
 
   if (!oauth_->authenticated()) {
@@ -216,15 +220,15 @@ void OpenTidalCoverProvider::FlushRequests() {
     return;
   }
 
-  if (!albumcover_requests_queue_.isEmpty()) {
-    QueuedAlbumCoverRequestPtr queued_albumcover_request = albumcover_requests_queue_.dequeue();
-    SendAlbumCoverRequest(queued_albumcover_request->search, queued_albumcover_request->albumcover);
-    return;
-  }
-
   if (!search_requests_queue_.isEmpty()) {
     QueuedSearchRequestPtr queued_search_request = search_requests_queue_.dequeue();
     SendSearchRequest(queued_search_request->search);
+    return;
+  }
+
+  if (!albumcover_requests_queue_.isEmpty()) {
+    QueuedAlbumCoverRequestPtr queued_albumcover_request = TakeNextAlbumCoverRequest();
+    SendAlbumCoverRequest(queued_albumcover_request->search, queued_albumcover_request->albumcover);
     return;
   }
 
@@ -345,6 +349,7 @@ JsonBaseRequest::JsonObjectResult OpenTidalCoverProvider::ParseJsonObject(QNetwo
 
 }
 
+// Returns true if a failed request should be sent again with a new access token, retried is set so it's only done once for each request.
 bool OpenTidalCoverProvider::RetryWithNewAccessToken(const QNetworkReply *reply, bool &retried) const {
 
   // The access token is cleared when a request is rejected, so the request was sent with the current one when it failed for another reason.
@@ -379,7 +384,7 @@ void OpenTidalCoverProvider::SendSearchRequest(SearchRequestPtr search_request) 
   QUrl url(QLatin1String(kApiUrl) + "/searchResults"_L1);
   url.setQuery(url_query);
   QNetworkRequest network_request(url);
-  network_request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+  network_request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
   network_request.setHeader(QNetworkRequest::ContentTypeHeader, QLatin1String(kContentTypeHeader));
   if (oauth_->authenticated()) {
     network_request.setRawHeader("Authorization", oauth_->authorization_header());
@@ -461,6 +466,17 @@ void OpenTidalCoverProvider::AddAlbumCoverRequest(SearchRequestPtr search_reques
 
 }
 
+// Takes the request for the search which has sent the fewest album cover requests, the first albums are the best matches.
+OpenTidalCoverProvider::QueuedAlbumCoverRequestPtr OpenTidalCoverProvider::TakeNextAlbumCoverRequest() {
+
+  const QQueue<QueuedAlbumCoverRequestPtr>::const_iterator it = std::min_element(albumcover_requests_queue_.constBegin(), albumcover_requests_queue_.constEnd(), [](const QueuedAlbumCoverRequestPtr &a, const QueuedAlbumCoverRequestPtr &b) { return a->search->albumcover_requests_sent < b->search->albumcover_requests_sent; });
+  const QueuedAlbumCoverRequestPtr queued_albumcover_request = albumcover_requests_queue_.takeAt(std::distance(albumcover_requests_queue_.constBegin(), it));
+  ++queued_albumcover_request->search->albumcover_requests_sent;
+
+  return queued_albumcover_request;
+
+}
+
 void OpenTidalCoverProvider::SendAlbumCoverRequest(SearchRequestPtr search_request, AlbumCoverRequestPtr albumcover_request) {
 
   QUrlQuery url_query;
@@ -468,7 +484,7 @@ void OpenTidalCoverProvider::SendAlbumCoverRequest(SearchRequestPtr search_reque
   QUrl url(QLatin1String(kApiUrl) + QStringLiteral("/albums/%1/relationships/coverArt").arg(albumcover_request->album_id));
   url.setQuery(url_query);
   QNetworkRequest network_request(url);
-  network_request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+  network_request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
   network_request.setHeader(QNetworkRequest::ContentTypeHeader, QLatin1String(kContentTypeHeader));
   if (oauth_->authenticated()) {
     network_request.setRawHeader("Authorization", oauth_->authorization_header());
@@ -556,7 +572,7 @@ void OpenTidalCoverProvider::SendArtworkRequest(SearchRequestPtr search_request,
   QUrl url(QLatin1String(kApiUrl) + QLatin1String("/artworks/%1").arg(artwork_request->artwork_id));
   url.setQuery(url_query);
   QNetworkRequest network_request(url);
-  network_request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+  network_request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
   network_request.setHeader(QNetworkRequest::ContentTypeHeader, QLatin1String(kContentTypeHeader));
   if (oauth_->authenticated()) {
     network_request.setRawHeader("Authorization", oauth_->authorization_header());
@@ -614,6 +630,7 @@ void OpenTidalCoverProvider::HandleArtworkReply(QNetworkReply *reply, SearchRequ
     return;
   }
   const QJsonArray array_files = object_attributes["files"_L1].toArray();
+  CoverProviderSearchResults results;
   int i = 0;
   for (const QJsonValueConstRef &value_file : array_files) {
     if (!value_file.isObject()) {
@@ -641,14 +658,19 @@ void OpenTidalCoverProvider::HandleArtworkReply(QNetworkReply *reply, SearchRequ
     cover_result.image_url = url;
     cover_result.image_size = QSize(width, height);
     cover_result.number = ++i;
-    search_request->results << cover_result;
+    results << cover_result;
+  }
+
+  // The results are reported for each artwork, so the covers found are still used when the search reaches the time limit.
+  if (!results.isEmpty()) {
+    Q_EMIT SearchResults(search_request->id, results);
   }
 
 }
 
 void OpenTidalCoverProvider::FinishAllSearches() {
 
-  // The album cover and artwork requests that are waiting to be sent, also the ones to try again after logging in, can't be sent either, so finish their searches with the results so far.
+  // The album cover and artwork requests that are waiting to be sent, also the ones to try again after logging in, can't be sent either, so finish their searches.
   QList<SearchRequestPtr> search_requests;
   while (!search_requests_queue_.isEmpty()) {
     search_requests << search_requests_queue_.dequeue()->search;

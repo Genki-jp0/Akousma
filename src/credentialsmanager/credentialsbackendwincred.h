@@ -25,7 +25,6 @@
 #include "credentialsblockingbackendinterface.h"
 #include "credentialsidentity.h"
 
-// Stores passwords as generic credentials in Windows Credential Manager.
 class CredentialsBackendWinCred : public CredentialsBlockingBackendInterface {
  public:
   explicit CredentialsBackendWinCred(const CredentialsIdentity &identity = CredentialsIdentity::Akousma());

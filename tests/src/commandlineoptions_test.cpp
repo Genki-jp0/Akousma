@@ -33,6 +33,8 @@
 
 #include <QByteArray>
 #include <QByteArrayList>
+#include <QList>
+#include <QString>
 #include <QUrl>
 
 #include "core/commandlineoptions.h"
@@ -45,7 +47,7 @@ using namespace Qt::Literals::StringLiterals;
 namespace {
 
 // Parses the arguments like main() does, with the program name as the first argument.
-CommandlineOptions::ParseResult Parse(const QByteArrayList &arguments, CommandlineOptions::PlayerAction *player_action = nullptr, int *volume_modifier = nullptr) {
+CommandlineOptions::ParseResult Parse(const QByteArrayList &arguments, CommandlineOptions::PlayerAction *player_action = nullptr, int *volume_modifier = nullptr, int *play_track_at = nullptr, QByteArray *serialized = nullptr) {
 
   QByteArrayList all_arguments = QByteArrayList() << QByteArrayLiteral("strawberry") << arguments;
   std::vector<char*> argv;
@@ -67,6 +69,8 @@ CommandlineOptions::ParseResult Parse(const QByteArrayList &arguments, Commandli
   const CommandlineOptions::ParseResult result = options.Parse();
   if (player_action) *player_action = options.player_action();
   if (volume_modifier) *volume_modifier = options.volume_modifier();
+  if (play_track_at) *play_track_at = options.play_track_at();
+  if (serialized) *serialized = options.Serialize();
 
   return result;
 
@@ -100,6 +104,31 @@ TEST(CommandlineOptionsTest, PlayerOptionsRun) {
 
 }
 
+// Regression test: resizing the window was a player action, so it replaced another player action, like playing.
+TEST(CommandlineOptionsTest, ResizingTheWindowKeepsThePlayerAction) {
+
+  const QList<QByteArrayList> all_arguments = QList<QByteArrayList>() << (QByteArrayList() << QByteArrayLiteral("--play") << QByteArrayLiteral("-w") << QByteArrayLiteral("800x600"))
+                                                                      << (QByteArrayList() << QByteArrayLiteral("-w") << QByteArrayLiteral("800x600") << QByteArrayLiteral("--play"));
+  for (const QByteArrayList &arguments : all_arguments) {
+    QByteArray serialized;
+    EXPECT_EQ(CommandlineOptions::ParseResult::Run, Parse(arguments, nullptr, nullptr, nullptr, &serialized));
+    // The options are sent to the running instance like this.
+    CommandlineOptions options;
+    options.Load(serialized);
+    EXPECT_EQ(CommandlineOptions::PlayerAction::Play, options.player_action());
+    EXPECT_EQ(u"800x600"_s, options.window_size());
+  }
+
+  // The options are not empty with only the window size, otherwise the running instance would only show the window.
+  QByteArray serialized;
+  EXPECT_EQ(CommandlineOptions::ParseResult::Run, Parse(QByteArrayList() << QByteArrayLiteral("--resize-window") << QByteArrayLiteral("800x600"), nullptr, nullptr, nullptr, &serialized));
+  CommandlineOptions options;
+  options.Load(serialized);
+  EXPECT_EQ(CommandlineOptions::PlayerAction::None, options.player_action());
+  EXPECT_FALSE(options.is_empty());
+
+}
+
 // Regression test: the volume change wasn't limited, so the largest and smallest numbers overflowed when negated or added to the volume.
 TEST(CommandlineOptionsTest, VolumeChangeIsLimited) {
 
@@ -112,6 +141,23 @@ TEST(CommandlineOptionsTest, VolumeChangeIsLimited) {
   EXPECT_EQ(100, volume_modifier);
   EXPECT_EQ(CommandlineOptions::ParseResult::Run, Parse(QByteArrayList() << QByteArrayLiteral("--volume-decrease-by") << QByteArrayLiteral("-2147483648"), nullptr, &volume_modifier));
   EXPECT_EQ(100, volume_modifier);
+
+}
+
+// Regression test: the track number counted from 0, so the first track was played with 0, but the help says "Play the <n>th track".
+TEST(CommandlineOptionsTest, PlayTrackCountsFromOne) {
+
+  int play_track_at = 0;
+  EXPECT_EQ(CommandlineOptions::ParseResult::Run, Parse(QByteArrayList() << QByteArrayLiteral("--play-track") << QByteArrayLiteral("1"), nullptr, nullptr, &play_track_at));
+  EXPECT_EQ(0, play_track_at);
+  EXPECT_EQ(CommandlineOptions::ParseResult::Run, Parse(QByteArrayList() << QByteArrayLiteral("-k") << QByteArrayLiteral("3"), nullptr, nullptr, &play_track_at));
+  EXPECT_EQ(2, play_track_at);
+
+  // There is no track 0, and the option is ignored when it's not a number.
+  for (const QByteArray &track : {QByteArrayLiteral("0"), QByteArrayLiteral("-1"), QByteArrayLiteral("first")}) {
+    EXPECT_EQ(CommandlineOptions::ParseResult::Run, Parse(QByteArrayList() << QByteArrayLiteral("--play-track") << track, nullptr, nullptr, &play_track_at)) << track.constData();
+    EXPECT_EQ(-1, play_track_at) << track.constData();
+  }
 
 }
 

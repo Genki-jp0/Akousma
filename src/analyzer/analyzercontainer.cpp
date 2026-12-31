@@ -2,6 +2,7 @@
    Strawberry Music Player
    This file was part of Clementine.
    Copyright 2010, David Sansome <me@davidsansome.com>
+   Copyright 2018-2026, Jonas Kvinge <jonas@jkvinge.net>
 
    Strawberry is free software: you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -19,13 +20,10 @@
 
 #include "config.h"
 
-#include <chrono>
-
 #include <QObject>
 #include <QWidget>
 #include <QVariant>
 #include <QString>
-#include <QTimer>
 #include <QBoxLayout>
 #include <QLayout>
 #include <QMenu>
@@ -46,14 +44,14 @@
 #include "turbineanalyzer.h"
 #include "sonogramanalyzer.h"
 #include "waverubberanalyzer.h"
-#include "rainbowanalyzer.h"
+#include "rainbowdashanalyzer.h"
+#include "nyancatanalyzer.h"
 
 #include "includes/shared_ptr.h"
 #include "core/logging.h"
 #include "core/settings.h"
 #include "engine/enginebase.h"
 
-using namespace std::chrono_literals;
 using namespace Qt::Literals::StringLiterals;
 
 namespace {
@@ -61,6 +59,7 @@ constexpr char kSettingsGroup[] = "Analyzer";
 constexpr char kSettingsType[] = "type";
 constexpr char kSettingsFramerate[] = "framerate";
 constexpr char kSettingsVsync[] = "vsync";
+constexpr char kSettingsScaling[] = "scaling";
 constexpr int kLowFramerate = 20;
 constexpr int kMediumFramerate = 25;
 constexpr int kHighFramerate = 30;
@@ -78,14 +77,13 @@ AnalyzerContainer::AnalyzerContainer(QWidget *parent)
     : QWidget(parent),
       current_framerate_(kMediumFramerate),
       vsync_(false),
+      scaling_(true),
       context_menu_(new QMenu(this)),
       context_menu_framerate_(new QMenu(tr("Framerate"), this)),
       vsync_action_(nullptr),
       custom_framerate_action_(nullptr),
       group_(new QActionGroup(this)),
       group_framerate_(new QActionGroup(this)),
-      double_click_timer_(new QTimer(this)),
-      ignore_next_click_(false),
       current_analyzer_(nullptr),
       engine_(nullptr) {
 
@@ -111,6 +109,11 @@ AnalyzerContainer::AnalyzerContainer(QWidget *parent)
   QObject::connect(custom_framerate_action_, &QAction::triggered, this, &AnalyzerContainer::ChooseCustomFramerate);
 
   context_menu_->addMenu(context_menu_framerate_);
+
+  scaling_action_ = context_menu_->addAction(tr("Scale"));
+  scaling_action_->setCheckable(true);
+  QObject::connect(scaling_action_, &QAction::triggered, this, &AnalyzerContainer::ScalingChanged);
+
   context_menu_->addSeparator();
 
   AddAnalyzerType<BlockAnalyzer>();
@@ -129,10 +132,6 @@ AnalyzerContainer::AnalyzerContainer(QWidget *parent)
   group_->addAction(disable_action_);
 
   context_menu_->addSeparator();
-
-  double_click_timer_->setSingleShot(true);
-  double_click_timer_->setInterval(250ms);
-  QObject::connect(double_click_timer_, &QTimer::timeout, this, &AnalyzerContainer::ShowPopupMenu);
 
   Load();
 
@@ -173,10 +172,6 @@ void AnalyzerContainer::mouseReleaseEvent(QMouseEvent *e) {
 
 }
 
-void AnalyzerContainer::ShowPopupMenu() {
-  context_menu_->popup(last_click_pos_);
-}
-
 void AnalyzerContainer::wheelEvent(QWheelEvent *e) {
   Q_EMIT WheelEvent(e->angleDelta().y());
 }
@@ -195,6 +190,7 @@ void AnalyzerContainer::DisableAnalyzer() {
 
 }
 
+// Returns false when the analyzer couldn't be created, the current analyzer is kept then.
 bool AnalyzerContainer::ChangeAnalyzer(const int id) {
 
   QObject *instance = analyzer_types_.at(id)->newInstance(Q_ARG(QWidget*, this));
@@ -211,6 +207,7 @@ bool AnalyzerContainer::ChangeAnalyzer(const int id) {
   current_framerate_ = current_framerate_ == 0 ? kMediumFramerate : current_framerate_;
   current_analyzer_->SetVsync(vsync_);
   current_analyzer_->ChangeTimeout(TimeoutForFramerate(EffectiveFramerate()));
+  current_analyzer_->SetScaling(scaling_);
 
   layout()->addWidget(current_analyzer_);
 
@@ -267,6 +264,17 @@ void AnalyzerContainer::ApplyFramerate() {
 
 }
 
+// The other analyzers always fill the window.
+void AnalyzerContainer::ScalingChanged(const bool scaling) {
+
+  scaling_ = scaling;
+  if (current_analyzer_) {
+    current_analyzer_->SetScaling(scaling);
+  }
+  SaveScaling();
+
+}
+
 void AnalyzerContainer::Load() {
 
   Settings s;
@@ -274,9 +282,12 @@ void AnalyzerContainer::Load() {
   QString type = s.value(kSettingsType, u"BlockAnalyzer"_s).toString();
   current_framerate_ = s.value(kSettingsFramerate, kMediumFramerate).toInt();
   vsync_ = s.value(kSettingsVsync, false).toBool();
+  scaling_ = s.value(kSettingsScaling, true).toBool();
   s.endGroup();
 
-  current_framerate_ = current_framerate_ <= 0 ? kMediumFramerate : qBound(kMinFramerate, current_framerate_, kMaxFramerate);
+  if (current_framerate_ < kMinFramerate || current_framerate_ > kMaxFramerate) current_framerate_ = kMediumFramerate;
+
+  scaling_action_->setChecked(scaling_);
 
   // Analyzer
   if (type.isEmpty()) {
@@ -358,6 +369,15 @@ void AnalyzerContainer::SaveFramerate() {
   Settings s;
   s.beginGroup(kSettingsGroup);
   s.setValue(kSettingsFramerate, current_framerate_);
+  s.endGroup();
+
+}
+
+void AnalyzerContainer::SaveScaling() {
+
+  Settings s;
+  s.beginGroup(kSettingsGroup);
+  s.setValue(kSettingsScaling, scaling_);
   s.endGroup();
 
 }

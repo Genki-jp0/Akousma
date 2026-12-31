@@ -4552,6 +4552,61 @@ TEST_F(TaggerTest, TestCoverThatCannotBeLoadedKeepsExistingCover) {
 
 }
 
+// Regression test: the transparent parts of a cover converted to JPEG were black.
+TEST_F(TaggerTest, TestTransparentCoverIsConvertedWithWhiteBackground) {
+
+  TemporaryResource r(u":/audio/strawberry.flac"_s);
+
+  QImage image(32, 32, QImage::Format_ARGB32);
+  image.fill(Qt::transparent);
+  QByteArray image_data;
+  QBuffer buffer(&image_data);
+  ASSERT_TRUE(buffer.open(QIODevice::WriteOnly));
+  ASSERT_TRUE(image.save(&buffer, "PNG"));
+  buffer.close();
+
+  // Only JPEG and PNG covers are used as they are, covers of other types are converted.
+  TaggerTagLib tagger;
+  ASSERT_TRUE(tagger.SaveEmbeddedCover(r.fileName(), SaveTagCoverData(image_data, u"image/webp"_s)).success());
+
+  QByteArray saved_data;
+  ASSERT_TRUE(tagger.LoadEmbeddedCover(r.fileName(), saved_data).success());
+  const QImage saved_image = QImage::fromData(saved_data, "JPEG");
+  ASSERT_EQ(image.size(), saved_image.size());
+  EXPECT_GT(qGray(saved_image.pixel(16, 16)), 250);
+
+}
+
+// Regression test: covers were converted to JPEG with the default quality, which blurred text in strong colors.
+TEST_F(TaggerTest, TestCoverIsConvertedToJpegWithHighQuality) {
+
+  TemporaryResource r(u":/audio/strawberry.flac"_s);
+
+  // Red lines on black, with the default quality they get dark, since the colors are blurred.
+  QImage image(64, 64, QImage::Format_RGB32);
+  image.fill(Qt::black);
+  for (int y = 0; y < image.height(); ++y) {
+    for (int x = 0; x < image.width(); x += 4) {
+      image.setPixel(x, y, qRgb(255, 0, 0));
+    }
+  }
+  QByteArray image_data;
+  QBuffer buffer(&image_data);
+  ASSERT_TRUE(buffer.open(QIODevice::WriteOnly));
+  ASSERT_TRUE(image.save(&buffer, "BMP"));
+  buffer.close();
+
+  TaggerTagLib tagger;
+  ASSERT_TRUE(tagger.SaveEmbeddedCover(r.fileName(), SaveTagCoverData(image_data, u"image/bmp"_s)).success());
+
+  QByteArray saved_data;
+  ASSERT_TRUE(tagger.LoadEmbeddedCover(r.fileName(), saved_data).success());
+  const QImage saved_image = QImage::fromData(saved_data, "JPEG");
+  ASSERT_EQ(image.size(), saved_image.size());
+  EXPECT_GT(qRed(saved_image.pixel(32, 32)), 230);
+
+}
+
 TEST_F(TaggerTest, TestEmptyCoverRemovesCover) {
 
   TemporaryResource r(u":/audio/strawberry.flac"_s);

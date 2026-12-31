@@ -107,6 +107,7 @@ constexpr int kDropShadowAlpha[kDropShadowSize] = { 117, 96, 77, 59, 44, 32, 22,
 QGradientStops DropShadowStops(const qreal start, const qreal pixel_length) {
 
   QGradientStops stops;
+  stops.reserve(kDropShadowSize + 1);
   stops << QGradientStop(start, QColor(0, 0, 0, kDropShadowAlpha[0]));
   for (int i = 0; i < kDropShadowSize; ++i) {
     stops << QGradientStop(start + (i + 0.5) * pixel_length, QColor(0, 0, 0, kDropShadowAlpha[i]));
@@ -142,6 +143,7 @@ constexpr wl_registry_listener kLayerShellRegistryListener = { LayerShellRegistr
 
 }  // namespace
 
+// Wayland compositors don't let windows position themselves, so on Wayland the OSD is shown as a layer shell surface, which not all compositors support.
 bool OSDPretty::IsLayerShellAvailable() {
 
 #ifdef HAVE_LAYERSHELLQT
@@ -407,6 +409,7 @@ QRect OSDPretty::PopupGeometry(QScreen *screen) const {
 
 }
 
+// Keeps the position within the geometry of the screen, the position is relative to the geometry.
 QPoint OSDPretty::KeepOnScreen(const QRect geometry, const QPoint pos) const {
 
   // std::max() keeps the range valid if the OSD is still larger than the screen.
@@ -414,6 +417,7 @@ QPoint OSDPretty::KeepOnScreen(const QRect geometry, const QPoint pos) const {
 
 }
 
+// Snaps the position to the horizontal center of the screen when it's near it, the position is relative to the geometry.
 QPoint OSDPretty::SnapToCenter(const QRect geometry, const QPoint pos) const {
 
   const int center_x = (geometry.width() - width()) / 2;
@@ -425,6 +429,7 @@ QPoint OSDPretty::SnapToCenter(const QRect geometry, const QPoint pos) const {
 
 }
 
+// Shows the OSD on the screen it's dragged to, and updates the size limits for it, so it fits on it before it's kept within its bounds.
 void OSDPretty::SetDragScreen(QScreen *screen) {
 
   popup_screen_ = screen;
@@ -1039,6 +1044,8 @@ QScreen *OSDPretty::current_screen(const QPoint pos) const {
 
 }
 
+// When the user has been moving the popup, use current_screen() and current_pos() to get its current screen and position.
+// They return invalid values if the popup is hidden.
 QScreen *OSDPretty::current_screen() const { return current_screen(pos()); }
 
 QPoint OSDPretty::current_pos() const {
@@ -1066,6 +1073,7 @@ void OSDPretty::set_background_opacity(const qreal opacity) {
   if (isVisible()) update();
 }
 
+// Overwritten when ReloadSettings() is called.
 void OSDPretty::set_foreground_color(const QRgb color) {
 
   foreground_color_ = QColor(color);
@@ -1078,6 +1086,7 @@ void OSDPretty::set_foreground_color(const QRgb color) {
 
 }
 
+// Popup duration in milliseconds.  Only used in Mode::Popup.
 void OSDPretty::set_popup_duration(const int msec) {
   popup_duration_ = std::chrono::milliseconds(msec);
 }

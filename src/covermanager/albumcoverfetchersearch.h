@@ -28,7 +28,6 @@
 #include <QObject>
 #include <QPair>
 #include <QMap>
-#include <QMultiMap>
 #include <QHash>
 #include <QByteArray>
 #include <QString>
@@ -47,9 +46,6 @@ class CoverProviders;
 class NetworkAccessManager;
 class NetworkTimeouts;
 
-// This class encapsulates a single search for covers initiated by an AlbumCoverFetcher.
-// The search engages all of the known cover providers.
-// AlbumCoverFetcherSearch signals search results to an interested AlbumCoverFetcher when all of the providers have done their part.
 class AlbumCoverFetcherSearch : public QObject {
   Q_OBJECT
 
@@ -59,7 +55,6 @@ class AlbumCoverFetcherSearch : public QObject {
 
   void Start(SharedPtr<CoverProviders> cover_providers);
 
-  // Cancels all pending requests.  No Finished signals will be emitted, and it is the caller's responsibility to delete the AlbumCoverFetcherSearch.
   void Cancel();
 
   CoverSearchStatistics statistics() const { return statistics_; }
@@ -67,10 +62,8 @@ class AlbumCoverFetcherSearch : public QObject {
   static bool CoverProviderSearchResultCompareNumber(const CoverProviderSearchResult &a, const CoverProviderSearchResult &b);
 
  Q_SIGNALS:
-  // It's the end of search (when there was no fetch-me-a-cover request).
   void SearchFinished(quint64, const CoverProviderSearchResults &results);
 
-  // It's the end of search and we've fetched a cover.
   void AlbumCoverFetched(const quint64 id, const AlbumCoverImageResult &result);
 
  private Q_SLOTS:
@@ -80,11 +73,27 @@ class AlbumCoverFetcherSearch : public QObject {
   void TerminateSearch();
 
  private:
+  struct PendingImageLoad {
+    int number;
+    CoverProviderSearchResult result;
+  };
+
+  struct CandidateImage {
+    CandidateImage(const CoverProviderSearchResult &_result, const AlbumCoverImageResult &_album_cover) : result(_result), album_cover(_album_cover) {}
+    CoverProviderSearchResult result;
+    AlbumCoverImageResult album_cover;
+  };
+
   void ProviderSearchResults(CoverProvider *provider, const CoverProviderSearchResults &results);
   void AllProvidersFinished();
 
+  static bool IsEdition(const QString &text);
+  static QString AlbumRemoveEdition(const QString &album);
+  static QString ComparableAlbum(const QString &album);
+  static bool IsSameAlbum(const QString &album1, const QString &album2);
   void FetchMoreImages();
   static float ScoreImage(const QSize size);
+  QMap<int, CandidateImage>::const_iterator BestImage() const;
   void SendBestImage();
 
   static bool ProviderCompareOrder(CoverProvider *a, CoverProvider *b);
@@ -93,24 +102,17 @@ class AlbumCoverFetcherSearch : public QObject {
  private:
   CoverSearchStatistics statistics_;
 
-  // Search request encapsulated by this AlbumCoverFetcherSearch.
   CoverSearchRequest request_;
 
-  // Complete results (from all of the available providers).
   CoverProviderSearchResults results_;
 
   QMap<int, CoverProvider*> pending_requests_;
-  QHash<QNetworkReply*, CoverProviderSearchResult> pending_image_loads_;
+  QHash<QNetworkReply*, PendingImageLoad> pending_image_loads_;
+  int next_image_load_number_;
   QTimer *timer_search_timeout_;
   NetworkTimeouts *image_load_timeout_;
 
-  // QMap is sorted by key (score).
-  struct CandidateImage {
-    CandidateImage(const CoverProviderSearchResult &_result, const AlbumCoverImageResult &_album_cover) : result(_result), album_cover(_album_cover) {}
-    CoverProviderSearchResult result;
-    AlbumCoverImageResult album_cover;
-  };
-  QMultiMap<float, CandidateImage> candidate_images_;
+  QMap<int, CandidateImage> candidate_images_;
 
   SharedPtr<NetworkAccessManager> network_;
 

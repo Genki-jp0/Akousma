@@ -51,6 +51,7 @@
 #include "core/song.h"
 #include "utilities/strutils.h"
 #include "utilities/urlpolicy.h"
+#include "utilities/urlutils.h"
 #include "core/player.h"
 #include "engine/enginebase.h"
 #include "playlist/playlist.h"
@@ -151,6 +152,7 @@ Mpris2::Mpris2(const SharedPtr<Player> player,
   QObject::connect(&*playlist_manager_, &PlaylistManager::AllPlaylistsLoaded, this, &Mpris2::AllPlaylistsLoaded);
   QObject::connect(&*playlist_manager_, &PlaylistManager::CurrentSongChanged, this, &Mpris2::CurrentSongChanged);
   QObject::connect(&*playlist_manager_, &PlaylistManager::PlaylistChanged, this, &Mpris2::PlaylistChangedSlot);
+  QObject::connect(&*playlist_manager_, &PlaylistManager::PlaylistRenamed, this, &Mpris2::PlaylistRenamed);
   QObject::connect(&*playlist_manager_, &PlaylistManager::QueueChanged, this, &Mpris2::PlaylistQueueChanged);
   QObject::connect(&*playlist_manager_, &PlaylistManager::PlaylistAdded, this, &Mpris2::PlaylistCollectionChanged);
   QObject::connect(&*playlist_manager_, &PlaylistManager::PlaylistClosed, this, &Mpris2::PlaylistCollectionChanged);
@@ -585,7 +587,7 @@ void Mpris2::SetVolume(const double volume) {
 }
 
 qint64 Mpris2::Position() const {
-  return player_->engine()->position_nanosec() / kNsecPerUsec;
+  return player_->PositionNanosec() / kNsecPerUsec;
 }
 
 double Mpris2::MaximumRate() const { return 1.0; }
@@ -690,6 +692,7 @@ void Mpris2::Play() {
 
 }
 
+// Returns the position in nanoseconds to seek to for a seek by the offset in microseconds from a D-Bus client, limited to the start and the end of the song.
 quint64 Mpris2::SeekPositionNanosec(const qint64 position_nanosec, const qint64 length_nanosec, const qint64 offset_usec) {
 
   // The offset is added in microseconds and limited to the length before it's converted to nanoseconds, since a large offset from a D-Bus client would overflow.
@@ -907,11 +910,10 @@ void Mpris2::ActivatePlaylist(const QDBusObjectPath &mpris2_playlist_id) {
     qLog(Error) << "Playlist isn't opened!";
     return;
   }
-  playlist_manager_->SetActivePlaylist(playlist_id);
-  player_->Next();
+  player_->ActivatePlaylist(playlist_id);
 
   // A changed active playlist replaces the track list when the notification is sent, see ActivePlaylistChanged().
-  // When the playlist was already active, Next() can still play a song which is not in the track list, so replace it now.
+  // When the playlist was already active, starting it can still play a song which is not in the track list, so replace it now.
   if (!active_playlist_notification_pending_) {
     EmitTrackListReplaced();
   }
@@ -961,6 +963,21 @@ void Mpris2::PlaylistChangedSlot(Playlist *playlist) {
   // This is for all changes, the items added and removed signals are only sent for some, and the queue and album shuffle are updated after the songs are added, so notify when control returns to the event loop.
   if (playlist == playlist_manager_->active()) {
     QueueCapabilitiesNotification();
+  }
+
+}
+
+void Mpris2::PlaylistRenamed(const int id, const QString &new_name) {
+
+  MprisPlaylist mpris_playlist;
+  mpris_playlist.id = MakePlaylistPath(id);
+  mpris_playlist.name = new_name;
+
+  Q_EMIT PlaylistChanged(mpris_playlist);
+
+  // The name is also part of the active playlist property.
+  if (id == playlist_manager_->active_id()) {
+    EmitNotification(u"ActivePlaylist"_s, QVariant::fromValue(ActivePlaylist()), u"org.mpris.MediaPlayer2.Playlists"_s);
   }
 
 }

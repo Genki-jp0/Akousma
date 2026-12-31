@@ -91,6 +91,7 @@ void MoodbarProxyStyle::ReloadSettings() {
 
 }
 
+// An empty byte array means there's no moodbar, so just show a normal slider.
 void MoodbarProxyStyle::SetMoodbarData(const QByteArray &data) {
 
   data_ = data;
@@ -103,6 +104,7 @@ void MoodbarProxyStyle::SetMoodbarData(const QByteArray &data) {
 
 }
 
+// If the moodbar is disabled then a normal slider will always be shown.
 void MoodbarProxyStyle::SetShowMoodbar(const bool show) {
 
   if (show == show_) return;
@@ -387,6 +389,8 @@ QPixmap MoodbarProxyStyle::MoodbarPixmap(const ColorVector &colors, const QSize 
 
 }
 
+// Sets the active moodbar color scheme and persists the choice to QSettings.
+// Called by TrackSlider's seekbar context menu.
 void MoodbarProxyStyle::SetStyle(const MoodbarSettings::Style style) {
 
   Settings s;

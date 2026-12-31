@@ -372,6 +372,7 @@ void SpotifyRequest::ArtistsSearch() {
 
 }
 
+// Returns the limit for the page of the search at the offset, 0 for no limit, or -1 when the search limit is reached.
 int SpotifyRequest::SearchRequestLimit(const int search_limit, const int offset) {
 
   if (search_limit <= 0) return 0;
@@ -559,6 +560,7 @@ void SpotifyRequest::ArtistsReplyReceived(QNetworkReply *reply, const int limit_
 
 }
 
+// Returns the cursor for the next page of followed artists, which are paged with a cursor instead of an offset, or an empty string when it's the last page.
 QString SpotifyRequest::NextArtistsCursor(const QJsonObject &object_artists) {
 
   // The next URL is null on the last page.
@@ -1307,7 +1309,7 @@ void SpotifyRequest::AddAlbumCoverRequest(const Song &song) {
   AlbumCoverRequest request;
   request.album_id = song.album_id();
   request.url = song.art_automatic();
-  request.filename = CoverUtils::CoverFilePath(CoverOptions(), song.source(), song.effective_albumartist(), song.effective_album(), song.album_id(), QString(), request.url);
+  request.filename = CoverUtils::CoverFilePath(CoverOptions(), song.source(), song.effective_albumartist(), song.effective_album(), song.disc(), song.album_id(), QString(), request.url);
   if (request.filename.isEmpty()) return;
 
   album_covers_requests_sent_.insert(song.album_id(), song.song_id());
@@ -1321,7 +1323,7 @@ void SpotifyRequest::FlushAlbumCoverRequests() {
 
   while (!album_cover_requests_queue_.isEmpty() && album_covers_requests_active_ < kMaxConcurrentAlbumCoverRequests) {
     const AlbumCoverRequest request = album_cover_requests_queue_.dequeue();
-    QNetworkReply *reply = CreateGetRequest(request.url);
+    QNetworkReply *reply = CreateGetRequestWithoutCredentials(request.url);
     // Certificate errors for album covers are only warnings, they don't mean that songs are missing.
     QObject::disconnect(reply, &QNetworkReply::sslErrors, this, &HttpBaseRequest::HandleSSLErrors);
     QObject::connect(reply, &QNetworkReply::sslErrors, this, [this](const QList<QSslError> &ssl_errors) {

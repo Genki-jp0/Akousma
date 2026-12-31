@@ -335,7 +335,7 @@ CommandlineOptions::ParseResult CommandlineOptions::Parse() {
         log_levels_ = OptArgToString(option_argument);
         break;
       case LongOptions::LogFile:
-        log_file_ = OptArgToString(optarg);
+        log_file_ = OptArgToString(option_argument);
         break;
       case LongOptions::Version:{
         QString version_text = QString::fromUtf8(kVersionText).arg(QLatin1String(AKOUSMA_VERSION_DISPLAY), QLatin1String(AKOUSMA_BASE_STRAWBERRY_DISPLAY));
@@ -372,11 +372,11 @@ CommandlineOptions::ParseResult CommandlineOptions::Parse() {
         break;
 
       case LongOptions::ImportFrom:
-        import_from_ = OptArgToString(optarg);
+        import_from_ = OptArgToString(option_argument);
         break;
 
       case LongOptions::ImportItems:
-        import_items_ = OptArgToString(optarg);
+        import_items_ = OptArgToString(option_argument);
         break;
 
       case LongOptions::ImportQuiet:
@@ -392,11 +392,11 @@ CommandlineOptions::ParseResult CommandlineOptions::Parse() {
         break;
 
       case LongOptions::ExportSettings:
-        export_settings_ = OptArgToString(optarg);
+        export_settings_ = OptArgToString(option_argument);
         break;
 
       case LongOptions::ImportSettings:
-        import_settings_ = OptArgToString(optarg);
+        import_settings_ = OptArgToString(option_argument);
         break;
 
       case LongOptions::ResetSettings:
@@ -407,14 +407,15 @@ CommandlineOptions::ParseResult CommandlineOptions::Parse() {
         restarted_ = true;
         break;
 
-      case 'k':
-        play_track_at_ = OptArgToString(option_argument).toInt(&ok);
-        if (!ok) play_track_at_ = -1;
+      case 'k':{
+        // The first track is 1, like the help says, the row in the playlist starts at 0.
+        const int track = OptArgToString(option_argument).toInt(&ok);
+        play_track_at_ = ok && track >= 1 ? track - 1 : -1;
         break;
+      }
 
       case 'w':
         window_size_ = OptArgToString(option_argument);
-        player_action_ = PlayerAction::ResizeWindow;
         break;
 
       case LongOptions::CreateFingerPrint:
@@ -452,11 +453,8 @@ bool CommandlineOptions::is_empty() const {
          play_track_at_ == -1 &&
          !show_osd_ &&
          !toggle_pretty_osd_ &&
+         window_size_.isEmpty() &&
          urls_.isEmpty();
-}
-
-bool CommandlineOptions::contains_play_options() const {
-  return player_action_ != PlayerAction::None || play_track_at_ != -1 || !urls_.isEmpty();
 }
 
 QByteArray CommandlineOptions::Serialize() const {

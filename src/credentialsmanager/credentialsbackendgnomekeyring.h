@@ -36,9 +36,6 @@
 
 using SecretServiceAttributes = QMap<QString, QString>;
 
-// Stores passwords in GNOME Keyring using the org.freedesktop.secrets (Secret Service) D-Bus API, all calls are asynchronous.
-// This also works with other keyrings implementing the Secret Service API, for example KeePassXC.
-// Items are stored with the same attributes as the libsecret backend, so both backends can read each others passwords.
 class CredentialsBackendGnomeKeyring : public CredentialsBackendInterface {
   Q_OBJECT
 

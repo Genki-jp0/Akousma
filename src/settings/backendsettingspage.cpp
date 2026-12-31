@@ -200,6 +200,7 @@ void BackendSettingsPage::Load() {
 
   ui_->radiobutton_ebur128_loudness_normalization->setChecked(s.value(kEBUR128LoudnessNormalization, kDefaultEBUR128LoudnessNormalization).toBool());
   ui_->stickyslider_ebur128_target_level->setValue(static_cast<int>(s.value(kEBUR128TargetLevelLUFS, kDefaultEBUR128TargetLevelLUFS).toDouble() * 10));
+  ui_->checkbox_ebur128_compression->setChecked(s.value(kEBUR128Compression, kDefaultEBUR128Compression).toBool());
 
   ui_->checkbox_fadeout_stop->setChecked(s.value(kFadeoutEnabled, kDefaultFadeoutEnabled).toBool());
   ui_->checkbox_fadeout_cross->setChecked(s.value(kCrossfadeEnabled, kDefaultCrossfadeEnabled).toBool());
@@ -434,6 +435,7 @@ void BackendSettingsPage::Save() {
 
   s.setValue(kEBUR128LoudnessNormalization, ui_->radiobutton_ebur128_loudness_normalization->isChecked());
   s.setValue(kEBUR128TargetLevelLUFS, static_cast<double>(ui_->stickyslider_ebur128_target_level->value()) / 10);
+  s.setValue(kEBUR128Compression, ui_->checkbox_ebur128_compression->isChecked());
 
   s.setValue(kFadeoutEnabled, ui_->checkbox_fadeout_stop->isChecked());
   s.setValue(kCrossfadeEnabled, ui_->checkbox_fadeout_cross->isChecked());
@@ -732,6 +734,7 @@ void BackendSettingsPage::AddDevice(QComboBox *combobox, const EngineDevice &dev
 
 }
 
+// Returns the index of the item for the device, which is one of the values of the device of the item, or -1.
 int BackendSettingsPage::FindDevice(const QComboBox *combobox, const QVariant &device, const bool visible_only) {
 
   // The "Automatically select" and "Custom" items have no device, and are not a device.

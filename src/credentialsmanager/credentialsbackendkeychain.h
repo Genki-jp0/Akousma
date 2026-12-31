@@ -25,7 +25,6 @@
 #include "credentialsblockingbackendinterface.h"
 #include "credentialsidentity.h"
 
-// Stores passwords as generic passwords in the macOS Keychain.
 class CredentialsBackendKeychain : public CredentialsBlockingBackendInterface {
  public:
   explicit CredentialsBackendKeychain(const CredentialsIdentity &identity = CredentialsIdentity::Akousma());

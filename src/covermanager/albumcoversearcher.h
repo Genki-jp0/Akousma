@@ -60,7 +60,6 @@ class SizeOverlayDelegate : public QStyledItemDelegate {
   void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &idx) const override;
 };
 
-// This is a dialog that lets the user search for album covers
 class AlbumCoverSearcher : public QDialog {
   Q_OBJECT
 
@@ -73,7 +72,6 @@ class AlbumCoverSearcher : public QDialog {
     Role_ImageRequestId,
     Role_ImageFetchFinished,
     Role_ImageData,
-    Role_Image,
     Role_ImageDimensions,
     Role_ImageSize
   };
@@ -97,7 +95,6 @@ class AlbumCoverSearcher : public QDialog {
 
  private:
   void AbortSearch();
-  // Cancels loading the images of the results.
   void CancelCoverLoadingTasks();
 
   Ui_AlbumCoverSearcher *ui_;
@@ -110,7 +107,6 @@ class AlbumCoverSearcher : public QDialog {
 
   quint64 id_;
   QMap<quint64, QStandardItem*> cover_loading_tasks_;
-  // The cover chosen when the dialog was accepted.
   AlbumCoverImageResult accepted_result_;
 };
 

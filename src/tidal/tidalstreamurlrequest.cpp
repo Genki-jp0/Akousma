@@ -42,6 +42,7 @@
 #include "tidalservice.h"
 #include "tidalbaserequest.h"
 #include "utilities/urlpolicy.h"
+#include "utilities/urlutils.h"
 #include "tidalstreamurlrequest.h"
 
 using namespace Qt::Literals::StringLiterals;

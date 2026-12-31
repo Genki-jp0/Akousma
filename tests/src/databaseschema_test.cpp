@@ -121,6 +121,8 @@ TEST(DatabaseSchemaTest, SongIdsAreKeptAndNotReused) {
                                           << u"DROP TABLE songs"_s
                                           << u"ALTER TABLE songs_v30 RENAME TO songs"_s
                                           << u"CREATE UNIQUE INDEX idx_songs_url_beginning_cue_path ON songs (url, beginning, IFNULL(cue_path, ''))"_s
+                                          << u"ALTER TABLE playlists DROP COLUMN sort_column"_s
+                                          << u"ALTER TABLE playlists DROP COLUMN sort_order"_s
                                           << u"UPDATE schema_version SET version = 30"_s));
 
   QStringList inserts;
@@ -176,6 +178,8 @@ TEST(DatabaseSchemaTest, Akousma31KeepsSongIdsAndAddsDeviceCoverOptions) {
                                           << u"INSERT INTO devices (unique_id) VALUES ('device')"_s
                                           << u"INSERT INTO songs (rowid, title, url) VALUES (10, 'Deleted', 'file:///music/deleted.flac')"_s
                                           << u"DELETE FROM songs"_s
+                                          << u"ALTER TABLE playlists DROP COLUMN sort_column"_s
+                                          << u"ALTER TABLE playlists DROP COLUMN sort_order"_s
                                           << u"UPDATE schema_version SET version = 31"_s));
 
   ASSERT_EQ(DatabaseHealth::State::Ok, OpenWithDatabase(filename));
@@ -207,6 +211,8 @@ TEST(DatabaseSchemaTest, Strawberry31KeepsDeviceCoverOptionsAndAddsSongIds) {
                                           << legacy
                                           << u"INSERT INTO songs (rowid, title, url) VALUES (7, 'Kept', 'file:///music/kept.flac')"_s
                                           << u"INSERT INTO devices (unique_id, albumcover_copy, albumcover_type, albumcover_max_size) VALUES ('device', 0, 2, 600)"_s
+                                          << u"ALTER TABLE playlists DROP COLUMN sort_column"_s
+                                          << u"ALTER TABLE playlists DROP COLUMN sort_order"_s
                                           << u"UPDATE schema_version SET version = 31"_s));
 
   ASSERT_EQ(DatabaseHealth::State::Ok, OpenWithDatabase(filename));
@@ -239,5 +245,27 @@ TEST(DatabaseSchemaTest, NewDatabaseHasSongIds) {
   const QList<QVariantList> ids = Select(filename, u"SELECT ROWID FROM songs"_s);
   ASSERT_EQ(1, ids.count());
   EXPECT_EQ(2, ids.first().value(0).toInt());
+
+}
+
+// Akousma reached version 32 before Strawberry added the playlist index.
+TEST(DatabaseSchemaTest, Akousma32AddsPlaylistIndexAndSortState) {
+
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const QString filename = dir.filePath(u"akousma.db"_s);
+  ASSERT_EQ(DatabaseHealth::State::Ok, OpenWithDatabase(filename));
+  ASSERT_EQ(QString(), Exec(filename, QStringList()
+                                          << u"DROP INDEX idx_playlist_items_playlist_uuid"_s
+                                          << u"ALTER TABLE playlists DROP COLUMN sort_column"_s
+                                          << u"ALTER TABLE playlists DROP COLUMN sort_order"_s
+                                          << u"INSERT INTO playlists (name) VALUES ('Saved')"_s
+                                          << u"UPDATE schema_version SET version = 32"_s));
+
+  ASSERT_EQ(DatabaseHealth::State::Ok, OpenWithDatabase(filename));
+  EXPECT_EQ(1, Select(filename, u"SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_playlist_items_playlist_uuid'"_s).count());
+  const QList<QVariantList> state = Select(filename, u"SELECT sort_column, sort_order FROM playlists WHERE name = 'Saved'"_s);
+  ASSERT_EQ(1, state.count());
+  EXPECT_EQ((QVariantList() << -1 << 0), state.first());
 
 }

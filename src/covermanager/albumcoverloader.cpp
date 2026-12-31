@@ -77,6 +77,7 @@ AlbumCoverLoader::AlbumCoverLoader(const SharedPtr<TaggerClient> tagger_client, 
 
 }
 
+// Stops loading covers, tasks not finished yet are not finished, and new tasks are not processed.
 void AlbumCoverLoader::ExitAsync() {
 
   stop_requested_ = true;
@@ -102,6 +103,7 @@ void AlbumCoverLoader::Exit() {
 
 }
 
+// Cancels the tasks, also the remote covers being loaded for them, the cancelled tasks are not finished.
 void AlbumCoverLoader::CancelTask(const quint64 id) {
 
   CancelTasks(QSet<quint64>() << id);
@@ -128,6 +130,7 @@ void AlbumCoverLoader::CancelTasks(const QSet<quint64> &ids) {
 
 }
 
+// Aborts the remote covers being loaded for the tasks.
 void AlbumCoverLoader::AbortRemoteImages(const QSet<quint64> &ids) {
 
   QList<QNetworkReply*> replies;

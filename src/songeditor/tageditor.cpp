@@ -25,7 +25,6 @@
 #include <utility>
 #include <functional>
 #include <iterator>
-#include <limits>
 #include <memory>
 #include <optional>
 
@@ -83,7 +82,6 @@
 #include <QScrollArea>
 #include <QtEvents>
 #include <QSettings>
-#include <QMimeData>
 
 #include "constants/timeconstants.h"
 #include "core/iconloader.h"
@@ -96,7 +94,6 @@
 #include "utilities/mimeutils.h"
 #include "utilities/lrcutils.h"
 #include "utilities/imageutils.h"
-#include "utilities/coverutils.h"
 #include "utilities/coveroptions.h"
 #include "tagger/taggerclient.h"
 #include "tagger/tagid3v2version.h"
@@ -108,7 +105,7 @@
 #include "widgets/ratingbox.h"
 #include "collection/collectionbackend.h"
 #include "playlist/playlist.h"
-#include "playlist/playlistdelegates.h"
+#include "playlist/tagcompleter.h"
 #ifdef HAVE_TAGFETCHER
 #  include "tagfetcher/tagfetcher.h"
 #  include "trackselectiondialog.h"
@@ -329,13 +326,8 @@ bool TagEditor::eventFilter(QObject *o, QEvent *e) {
       }
 
       case QEvent::Drop:{
-        const QDropEvent *event = static_cast<QDropEvent*>(e);
-        if (event->mimeData()->hasImage()) {
-          QImage image = qvariant_cast<QImage>(event->mimeData()->imageData());
-          if (!image.isNull()) {
-            UpdateCover(UpdateCoverAction::New, AlbumCoverImageResult(image));
-          }
-        }
+        const AlbumCoverImageResult result = album_cover_choice_controller_->LoadImageFromDrop(static_cast<QDropEvent*>(e));
+        if (result.is_valid()) UpdateCover(UpdateCoverAction::New, result);
         break;
       }
 
@@ -414,7 +406,7 @@ void TagEditor::UpdateSelection(const QModelIndexList &indexes) {
         song.art_manual() != first_song.art_manual() ||
         song.art_embedded() != first_song.art_embedded() ||
         song.art_automatic() != first_song.art_automatic() ||
-        (song.art_embedded() && first_song.art_embedded() && (first_song.effective_albumartist() != song.effective_albumartist() || first_song.album() != song.album()))
+        (song.art_embedded() && first_song.art_embedded() && (first_song.effective_albumartist() != song.effective_albumartist() || first_song.album() != song.album() || !first_song.IsOnSameDisc(song)))
     ) {
       art_different = true;
     }
@@ -566,7 +558,7 @@ void TagEditor::SetText(QLabel *label, const int value, const QString &suffix, c
 
 void TagEditor::SetDate(QLabel *label, const qint64 time) {
 
-  if (time == std::numeric_limits<qint64>::max()) {  // -1
+  if (time <= 0) {
     label->setText(QObject::tr("Unknown"));
   }
   else {
@@ -830,13 +822,19 @@ void TagEditor::ClearCover() {
 void TagEditor::DeleteCover() {
 
   // The cover files of the songs when the tag editor was opened are deleted when saving, these can be the user's own images.
-  SongList songs;
   const QList<int> rows = CoverUpdateRows();
+  SongList songs;
+  songs.reserve(rows.count());
   for (const int row : rows) {
     songs << data_.value(row).original_;
   }
+  // The covers of these songs are deleted when saving too.
+  SongList other_deleted_songs;
+  for (const Data &tag_data : std::as_const(data_)) {
+    if (tag_data.cover_action_ == UpdateCoverAction::Delete) other_deleted_songs << tag_data.original_;
+  }
   const quint64 asked_songs_generation = songs_generation();
-  const std::optional<ConfirmedCoverFiles> confirmed_files = album_cover_choice_controller_->ConfirmDeleteCover(songs);
+  const std::optional<ConfirmedCoverFiles> confirmed_files = album_cover_choice_controller_->ConfirmDeleteCover(songs, other_deleted_songs);
   if (!confirmed_files) return;
 
   // The songs were replaced while the user was asked, the rows are other songs now.
@@ -859,6 +857,7 @@ void TagEditor::ShowCover() {
 
 }
 
+// Returns the rows of the selected songs, and the songs of the disc when the selected songs are from one disc of an album, since the cover is for the disc.
 QList<int> TagEditor::CoverUpdateRows() const {
 
   QList<int> rows;
@@ -867,20 +866,21 @@ QList<int> TagEditor::CoverUpdateRows() const {
 
   QString artist = data_.value(indexes.first().row()).current_.effective_albumartist();
   QString album = data_.value(indexes.first().row()).current_.album();
+  const Song first_song = data_.value(indexes.first().row()).current_;
 
   for (const QModelIndex &idx : indexes) {
     rows << idx.row();
-    if (artist != data_.value(idx.row()).current_.effective_albumartist() || album != data_.value(idx.row()).current_.album()) {
+    if (artist != data_.value(idx.row()).current_.effective_albumartist() || album != data_.value(idx.row()).current_.album() || !first_song.IsOnSameDisc(data_.value(idx.row()).current_)) {
       artist.clear();
       album.clear();
     }
   }
 
-  // Now check if we have any other songs cached that share that artist and album (and would therefore be changed as well)
+  // Now check if we have any other songs cached that share that artist, album and disc (and would therefore be changed as well)
   // The selected rows are included again, which changes nothing.
   if (!artist.isEmpty() && !album.isEmpty()) {
     for (int i = 0; i < data_.count(); ++i) {
-      if (data_[i].current_.effective_albumartist() == artist && data_[i].current_.album() == album) {
+      if (data_[i].current_.effective_albumartist() == artist && data_[i].current_.album() == album && data_[i].current_.IsOnSameDisc(first_song)) {
         rows << i;
       }
     }
@@ -925,6 +925,7 @@ void TagEditor::UpdateCover(const QList<int> &rows, const UpdateCoverAction cove
 
 }
 
+// Restores the cover of the song when saving the new cover failed, or a cover file to delete changed, the cover is not changed.
 void TagEditor::RestoreOriginalCover(Data &tag_data) {
 
   // UpdateCover() changed the cover when it was chosen, also a cover cleared or unset before choosing the new cover, so all of the cover is restored.
@@ -1011,6 +1012,8 @@ void TagEditor::Save() {
     for (const QUrl &url : {tag_data.original_.art_automatic(), tag_data.original_.art_manual()}) {
       if (!url.isValid() || !url.isLocalFile()) continue;
       const QString filename = url.toLocalFile();
+      // The file is kept for the other discs using it.
+      if (tag_data.cover_delete_confirmed_files_.is_shared(filename)) continue;
       if (cover_files_handled.contains(filename)) continue;
       cover_files_handled << filename;
       if (!QFile::exists(filename)) continue;
@@ -1030,7 +1033,13 @@ void TagEditor::Save() {
   }
   const auto cover_file_kept = [&cover_files_kept](const QUrl &url) { return url.isValid() && url.isLocalFile() && cover_files_kept.contains(url.toLocalFile()); };
 
-  QMap<QString, QUrl> cover_urls;
+  // The covers saved to each cover file, the discs of an album can have different covers with the same cover file path.
+  struct SavedCover {
+    QString filepath;
+    AlbumCoverImageResult cover_result;
+    QUrl cover_url;
+  };
+  QList<SavedCover> saved_covers;
 
   for (int i = 0; i < data_.count(); ++i) {
     Data &ref = data_[i];
@@ -1067,14 +1076,18 @@ void TagEditor::Save() {
               cover_url = ref.cover_result_.cover_url;
             }
             else {
-              QString cover_hash = QString::fromLatin1(CoverUtils::Sha1CoverHash(ref.current_.effective_albumartist(), ref.current_.album()).toHex());
-              if (cover_urls.contains(cover_hash)) {
-                cover_url = cover_urls[cover_hash];
+              // Songs with the same cover and cover file, like the songs of a disc, share the cover, so it's only saved once.
+              const QString cover_filepath = album_cover_choice_controller_->CoverFilePath(ref.current_, ref.cover_result_.cover_url);
+              for (const SavedCover &saved_cover : std::as_const(saved_covers)) {
+                if (saved_cover.filepath == cover_filepath && IsSameCoverResult(saved_cover.cover_result, ref.cover_result_)) {
+                  cover_url = saved_cover.cover_url;
+                  break;
+                }
               }
-              else {
+              if (!cover_url.isValid()) {
                 cover_url = album_cover_choice_controller_->SaveCoverToFileAutomatic(ref.current_, ref.cover_result_);
                 if (cover_url.isValid()) {
-                  cover_urls.insert(cover_hash, cover_url);
+                  saved_covers << SavedCover{cover_filepath, ref.cover_result_, cover_url};
                 }
               }
             }
@@ -1147,7 +1160,7 @@ void TagEditor::Save() {
         }
         else if (!ref.cover_result_.image.isNull()) {
           // Empty cover data removes the embedded cover, so an image without its data, like an image dropped on the cover, is encoded, otherwise the existing embedded cover would be removed instead.
-          save_tag_cover_data.cover_data = ImageUtils::SaveImageToJpegData(ref.cover_result_.image);
+          save_tag_cover_data.cover_data = ImageUtils::SaveImageToJpegData(ref.cover_result_.image, ImageUtils::kCoverJpegQuality);
           save_tag_cover_data.cover_mimetype = u"image/jpeg"_s;
           if (save_tag_cover_data.cover_data.isEmpty()) {
             qLog(Error) << "Could not encode the cover image for" << ref.current_.url();
@@ -1343,6 +1356,8 @@ void TagEditor::SongSaveTagsComplete(TaggerReplyPtr reply, const QString &filena
 
 }
 
+// Updates the cover of the saved song, then the collection is updated when all songs are saved.
+// The cover action only changes the cover of the song when the cover was saved to the tags, otherwise the cover was already set on the song when saving.
 void TagEditor::SongSaveTagsFinished(const bool success, const QString &error, const QString &filename, Song song, const UpdateCoverAction cover_action, const bool cover_saved_to_tags, const Song &song_lyrics_not_in_tags) {
 
   if (success) {

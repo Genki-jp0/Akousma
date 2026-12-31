@@ -1,6 +1,7 @@
 /*
    Strawberry Music Player
    Copyright 2024, Gustavo L Conte <suporte@gu.pro.br>
+   Copyright 2024-2026, Jonas Kvinge <jonas@jkvinge.net>
 
    Strawberry is free software: you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -32,9 +33,15 @@ class WaveRubberAnalyzer : public AnalyzerBase {
 
  protected:
   void resizeEvent(QResizeEvent *e) override;
+  void paletteChange() override;
   void analyze(QPainter &p, const Scope &s, const bool new_frame) override;
   void transform(Scope &scope) override;
   void demo(QPainter &p) override;
+  int IdleFrames(const EngineBase::State state) const override;
+
+ private:
+  void DrawCanvas(const Scope &s);
+  void DrawCurrentWave();
 
  private:
   QPixmap canvas_;

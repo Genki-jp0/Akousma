@@ -1,6 +1,6 @@
 /*
  * Strawberry Music Player
- * Copyright 2026, Jonas Kvinge <jonas@jkvinge.net>
+ * Copyright 2018-2026, Jonas Kvinge <jonas@jkvinge.net>
  *
  * Strawberry is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,21 +17,24 @@
  *
  */
 
-#ifndef CDDAUTILS_H
-#define CDDAUTILS_H
+#include "config.h"
 
-#include <QString>
-#include <QUrl>
+#include <QWidget>
+#include <QLineEdit>
+#include <QStyleOptionViewItem>
+#include <QModelIndex>
 
-namespace Utilities {
+#include "tagcompleter.h"
+#include "tagcompletionitemdelegate.h"
 
-// Returns the cdda URL of a CD device, the device is the path of the URL.
-// Windows devices, like \\.\D: from libcdio, would be the host of the URL, which can't contain them, so the drive is put in the path as /D:.
-QUrl CDDAUrlFromDevice(const QString &device);
+QWidget *TagCompletionItemDelegate::createEditor(QWidget *parent, const QStyleOptionViewItem &option, const QModelIndex &idx) const {
 
-// Returns the CD device from the path of a cdda URL, the path of a track URL without the track number.
-QString CDDADeviceFromUrlPath(const QString &path);
+  Q_UNUSED(option)
+  Q_UNUSED(idx)
 
-}  // namespace Utilities
+  QLineEdit *editor = new QLineEdit(parent);
+  new TagCompleter(backend_, column_, editor);
 
-#endif  // CDDAUTILS_H
+  return editor;
+
+}

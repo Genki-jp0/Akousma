@@ -46,7 +46,7 @@
 #  include "cddawindows.h"
 #endif
 #include "core/logging.h"
-#include "utilities/cddautils.h"
+#include "utilities/urlutils.h"
 
 using namespace std::chrono_literals;
 using namespace Qt::Literals::StringLiterals;
